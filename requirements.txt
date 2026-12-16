@@ -1,0 +1,10 @@
+# 소스코드로 직접 실행할 때 필요한 파이썬 패키지 (Python 3.10 이상, Windows)
+#   설치:  python -m pip install -r requirements.txt
+#   실행:  python app.pyw
+# FFmpeg는 별도로 필요합니다: 이 폴더 안에 ffmpeg\bin\ffmpeg.exe, ffprobe.exe 를 넣거나
+# 시스템에 설치(winget install Gyan.FFmpeg)해 주세요.
+
+tkinterdnd2>=0.4,<1.0   # 폴더 끌어다 놓기(드래그 앤 드롭) 기능
+
+# ---- 배포용 실행 파일(.exe)을 만들 때만 필요 (build.ps1) ----
+# pyinstaller>=6.0

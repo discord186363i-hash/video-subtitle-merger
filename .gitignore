@@ -1,0 +1,66 @@
+# ===== 파이썬 캐시 / 가상환경 =====
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# ===== 빌드 결과물 (Releases에만 올림) =====
+build/
+dist/
+release/
+*.spec
+*.zip
+*.7z
+
+# ===== FFmpeg 실행 파일 (용량이 커서 저장소 대신 Releases 배포판에 포함) =====
+ffmpeg/
+ffmpeg.exe
+ffprobe.exe
+ffplay.exe
+
+# ===== 프로그램이 만드는 결과물 / 기록 =====
+압축완료/
+작업기록.txt
+오류기록.txt
+*.작업중.*
+settings.json
+
+# ===== 테스트용 영상·자막 =====
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.wmv
+*.flv
+*.webm
+*.m4v
+*.ts
+*.mpg
+*.mpeg
+*.3gp
+*.srt
+*.ass
+*.ssa
+*.smi
+*.sami
+*.png
+*.jpg
+
+# ===== 내 PC 전용 파일 (바로가기에는 내 PC 경로가 들어 있음) =====
+*.lnk
+desktop.ini
+Thumbs.db
+.DS_Store
+
+# ===== 편집기 / 도구 설정 =====
+.vscode/
+.idea/
+.claude/
+*.log
+*.tmp
+
+# README 화면 사진은 올림
+!docs/
+!docs/*.png
