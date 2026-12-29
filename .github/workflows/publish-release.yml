@@ -1,0 +1,53 @@
+# 버전 태그(v1.2.3)를 올리면, 이미 만들어 확인한 zip을 그대로 다운로드 페이지(Releases)에 공개합니다.
+# 태그 메시지에 확인한 제작 기록 번호를 적어야 합니다:  build-run: 1234567890
+name: 새 버전 공개
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: 확인한 zip 가져와 공개
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          grep -q "^APP_VERSION = \"${TAG#v}\"" app.pyw || fail "app.pyw의 버전이 태그($TAG)와 다릅니다."
+          notes="docs/release-notes/$TAG.md"
+          [ -f "$notes" ] || fail "$notes 파일이 없습니다."
+
+          tag_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq 'select(.object.type=="tag").object.sha')
+          [ -n "$tag_sha" ] || fail "메시지가 있는 태그(git tag -a)가 아닙니다."
+          run=$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .message | sed -nE 's/^build-run: *([0-9]+) *$/\1/p')
+          [ -n "$run" ] || fail "태그 메시지에 build-run 번호가 없습니다."
+
+          read -r result path head < <(gh api "repos/$GH_REPO/actions/runs/$run" --jq '"\(.conclusion) \(.path) \(.head_sha)"')
+          [ "$result" = success ] && [[ "$path" == .github/workflows/build-windows.yml* ]] || fail "성공한 zip 제작 기록이 아닙니다: $result $path"
+          # zip을 만든 때와 프로그램 내용이 같은지 확인
+          git diff --exit-code "$head" HEAD -- app.pyw core.py build.ps1 requirements.txt icon.ico fonts LICENSE THIRD_PARTY_NOTICES.md 사용방법.txt \
+            || fail "zip을 만든 뒤에 프로그램 파일이 바뀌었습니다. 새로 만든 zip을 확인한 다음 공개하세요."
+
+          zip="VideoSubtitleMerger-$TAG-windows-x64.zip"
+          read -r id digest < <(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" --jq ".artifacts[]|select(.name==\"$zip\")|\"\(.id) \(.digest)\"")
+          [ -n "${id:-}" ] || fail "제작 기록에서 $zip 을 찾지 못했습니다."
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$zip"
+          echo "${digest#sha256:}  $zip" | sha256sum -c -
+          python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; assert '영상자막합병기/영상자막합병기.exe' in z.namelist()" "$zip"
+
+          gh release create "$TAG" "$zip" --verify-tag --latest --title "영상 자막 합병기 $TAG" --notes-file "$notes"

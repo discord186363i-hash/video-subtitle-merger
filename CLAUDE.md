@@ -94,7 +94,9 @@ $env:PATH="C:\Windows\System32;C:\Windows"; $env:APPDATA="<임시폴더>\appdata
 `report.json`에서 확인: `frozen:true`, ffmpeg/fonts 경로가 임시 폴더 안, `ui_family`가 학교안심, 두 테마 `titlebar_ok`, `font_check.used`가 `HakgyoansimGeurimilgiOTF-R`, `results`(H.264)와 `results_h265`(H.265)가 전부 `ok`. 끝나면 임시 폴더 삭제.
 
 **새 버전 배포 순서**
-1. `app.pyw`의 `APP_VERSION` 올리기 → 테스트 → `.\build.ps1` → 위 배포판 검증
-2. 커밋 & `git push` (사용자 확인 후)
-3. `gh release create v1.x.x "release\VideoSubtitleMerger-v1.x.x-windows-x64.zip" --title "영상 자막 합병기 v1.x.x" --latest --notes "변경 내용(쉬운 한국어)"`
-4. README의 zip 파일 이름(버전)이 바뀌면 함께 수정. 다운로드 링크는 `releases/latest`라 그대로 유지됨.
+1. `app.pyw`의 `APP_VERSION` 올리기 → 테스트 → README의 zip 파일 이름(버전)과 `docs/release-notes/v1.x.x.md`(변경 내용, 쉬운 한국어) 작성
+2. 커밋 & 작업용 브랜치에 `git push` (사용자 확인 후) → 자동 빌드·점검 통과 확인
+3. 사용자가 실행 기록 페이지에서 zip을 받아 직접 확인
+4. 사용자 승인 후 `main`에 합치고, 확인한 빌드 번호를 적은 태그를 올리면 `publish-release.yml`이 **그 zip을 그대로** 공개:
+   `git tag -a v1.x.x -m "v1.x.x" -m "build-run: <실행 기록 번호>"` → `git push origin v1.x.x`
+5. 다운로드 링크는 `releases/latest`라 그대로 유지됨. (자동 빌드를 못 쓸 때만 `.\build.ps1` + 위 배포판 검증 + `gh release create`)

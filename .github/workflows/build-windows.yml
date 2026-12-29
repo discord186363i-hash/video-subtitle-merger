@@ -15,7 +15,8 @@ on:
       - "fonts/**"
       - "사용방법.txt"
       - "THIRD_PARTY_NOTICES.md"
-      - ".github/**"
+      - ".github/workflows/build-windows.yml"
+      - ".github/scripts/**"
 
 permissions:
   contents: read
