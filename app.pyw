@@ -46,6 +46,36 @@ SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 FALLBACK_UI_FONT = "Malgun Gothic"
 SYSTEM_SUB_FONT_LABEL = "맑은 고딕 (윈도우 기본 글꼴)"
 
+# [옵션 설명] 창의 내용. "#"으로 시작하는 줄은 제목. 숫자는 1080p 영화 장면으로 잰 값(HANDOFF.md 2-10, 2-12)
+OPTION_HELP = """# 한눈에 고르기
+• 잘 모르겠으면: 둘 다 끄기 (어디서나 잘 재생됩니다)
+• 빨리 끝내고 싶으면: 「빠른 변환」만 켜기
+• 용량을 가장 줄이고 싶으면: 「H.265」만 켜기
+• 용량과 시간을 모두 챙기려면: 둘 다 켜기
+
+# ⚡ 빠른 변환
+원리: 영상을 줄이는 방법을 꼼꼼히 찾는 대신, 빨리 찾은 방법으로 바로 줄입니다.
+좋은 점: 변환 시간이 절반 정도로 줄어듭니다. (시험: 7.5초 → 3.5초)
+아쉬운 점: 파일이 10% 정도 커집니다. (시험: 2.6MB → 2.9MB)
+화질: 거의 같습니다. 화질이 비슷해지도록 용량을 조금 더 쓰기 때문입니다.
+재생: 영향이 없습니다. 원래 재생되던 기기에서 그대로 재생됩니다.
+
+# 📦 H.265로 용량 더 줄이기
+원리: 더 새로운 압축 방식입니다. 화면에서 비슷한 부분을 더 똑똑하게 찾아 한 번만 저장합니다.
+좋은 점: 비슷한 화질로 파일이 더 작아집니다. (시험: 추천 균형에서 약 30~36% 더 작음)
+아쉬운 점: 변환 시간이 1.3~2배 걸립니다.
+재생: 오래된 TV나 일부 PC에서는 재생되지 않을 수 있습니다. 영상 1개로 먼저 시험해 보세요.
+
+# ⚡+📦 둘 다 켜면
+H.265의 작은 용량은 거의 그대로이고, H.265만 켰을 때보다 시간이 20% 정도 줄어듭니다.
+기본 방식과 비슷한 시간에 파일은 30% 정도 더 작아집니다. 재생이 안 될 수 있는 점은 H.265와 같습니다.
+
+# 알아두세요
+• 용량이 큰 고화질 원본일수록 효과가 큽니다.
+• 이미 작게 압축된 영상(인터넷에서 받은 영상 등)은 어떤 옵션을 써도 별로 줄지 않습니다.
+• 숫자는 짧은 시험 영상으로 잰 값이라, 영상과 컴퓨터에 따라 달라집니다.
+• 실제로 얼마나 줄었는지는 변환 뒤 [자세한 결과]에서 볼 수 있습니다."""
+
 # ---------------------------------------------------------------- 테마 색상
 THEMES = {
     "glow": {  # 후광: 어두운 배경 + 은은한 블루/바이올렛
@@ -315,6 +345,10 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         self.count_row = ttk.Frame(self.root)
         self.btn_log = ttk.Button(self.count_row, text="📝 작업 기록 보기", command=self.toggle_log)
+        self.btn_help = ttk.Button(self.count_row, text="❓ 옵션 설명", command=self.show_help)
+        self.btn_report = ttk.Button(self.count_row, text="📊 자세한 결과", command=self.show_report)
+        self.reports = {}         # 영상 번호 → 자세한 결과
+        self.report_win = None
         self.count_label = ttk.Label(self.count_row, text="폴더를 추가하면 영상을 자동으로 찾아 보여줍니다.",
                                      style="Sub.TLabel")
 
@@ -425,6 +459,8 @@ class App:
 
         self.f2, self.f3, self.f4, self.f5 = f2, f3, f4, f5
         self.count_label.pack(side="left")
+        self.btn_help.pack(side="right")
+        self.btn_report.pack(side="right", padx=(0, 6))
         self.compact = False      # 작은 화면용 배치인지
         self.log_shown = False    # 작은 화면에서 목록 대신 작업 기록을 보고 있는지
         self.full_height = None
@@ -452,7 +488,7 @@ class App:
             self.btn_cancel.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=0)
             self.btn_open.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
             self.btn_log.configure(text="📝 작업 기록 보기")
-            self.btn_log.pack(side="right")
+            self.btn_log.pack(side="right", padx=(0, 6))
         else:
             self.drop.pack(fill="x", padx=10, pady=(0, 10))
             self.font_row.pack(fill="x", padx=10, pady=(0, 3), before=self.extra_row)
@@ -956,6 +992,7 @@ class App:
         self.batch_done = False
         self.tree.delete(*self.tree.get_children())
         self.jobs = []
+        self.reports = {}
         self.job_folder = []  # 영상마다 어느 폴더에서 왔는지 (self.folders의 순서)
         if not self.folders:
             self.count_label.config(text="폴더를 추가하면 영상을 자동으로 찾아 보여줍니다.")
@@ -1039,6 +1076,8 @@ class App:
             self.tree.item(iid, tags=("sub" if self.jobs[int(iid)].subtitle else "single",))
         self.cancel_event.clear()
         self.statuses = {}
+        self.reports = {}
+        self.fill_report()
         self.set_running(True)
         self.reset_progress_view()
         self.estimator = core.TimeEstimator()
@@ -1149,6 +1188,8 @@ class App:
         elif event == "done":
             i, st, msg = d["index"], d["status"], d["message"]
             self.statuses[i] = st
+            self.reports[i] = dict(d["detail"], name=self.tree.set(str(i), "file"))
+            self.fill_report()
             name = os.path.basename(self.jobs[i].video)
             self.tree.set(str(i), "status", STATUS_TEXT.get(st, st))
             if st == "error":
@@ -1230,6 +1271,100 @@ class App:
             if len(done) > 20:
                 items += [None, (f"그 밖에 {len(done) - 20}개는 원본 폴더 안에서 직접 열어 주세요", lambda: None)]
             self.popup(self.btn_open, items)
+
+    # ------------------------------------------------------------ 자세한 결과 / 옵션 설명 창
+    def make_window(self, title, w, h):
+        win = tk.Toplevel(self.root, bg=self.P["bg"])
+        win.title(title)
+        w = min(int(w * self.scale), self.root.winfo_screenwidth() - 40)
+        h = min(int(h * self.scale), self.root.winfo_screenheight() - 90)
+        x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2)
+        win.geometry(f"{w}x{h}+{x}+{max(0, min(self.root.winfo_rooty(), self.root.winfo_screenheight() - h - 80))}")
+        win.transient(self.root)
+        win.bind("<Escape>", lambda e: win.destroy())
+        ttk.Button(win, text="닫기", command=win.destroy).pack(side="bottom", pady=(4, 10))
+        return win
+
+    def text_box(self, parent, height):
+        """읽기 전용 글상자 (스크롤 포함)"""
+        P = self.P
+        box = ttk.Frame(parent)
+        t = tk.Text(box, height=height, wrap="word", font=self.f_base, bd=0, highlightthickness=0, padx=14, pady=10,
+                    bg=P["field"], fg=P["fg"], selectbackground=P["sel"], selectforeground=P["fg"], spacing3=3)
+        sb = ttk.Scrollbar(box, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True)
+        t.tag_configure("title", foreground=P["accent"], font=self.f_big, spacing1=8)
+        return box, t
+
+    def show_help(self):
+        win = self.help_win = self.make_window("옵션 설명 - 빠른 변환과 H.265", 820, 700)
+        box, t = self.text_box(win, 10)
+        box.pack(fill="both", expand=True, padx=12, pady=(12, 4))
+        for line in OPTION_HELP.split("\n"):
+            t.insert("end", line.lstrip("# ") + "\n", "title" if line.startswith("#") else ())
+        t.configure(state="disabled")
+
+    def show_report(self):
+        if self.report_win is not None and self.report_win.winfo_exists():
+            self.report_win.destroy()
+        win = self.report_win = self.make_window("자세한 결과", 1000, 640)
+        self.report_total = ttk.Label(win, text="", font=self.f_label, justify="left")
+        self.report_total.pack(anchor="w", padx=14, pady=(12, 6))
+        box, self.report_text = self.text_box(win, 11)
+        box.pack(side="bottom", fill="x", padx=12, pady=(6, 4))
+        mid = ttk.Frame(win)
+        mid.pack(fill="both", expand=True, padx=12)
+        cols = (("file", "영상 파일", 330, "w"), ("src", "원본", 95, "e"), ("out", "결과", 95, "e"),
+                ("saved", "용량 변화", 125, "e"), ("time", "걸린 시간", 95, "e"), ("status", "상태", 150, "w"))
+        tv = self.report_tree = ttk.Treeview(mid, columns=[c[0] for c in cols], show="headings", height=4)
+        for c, name, w, anchor in cols:
+            tv.heading(c, text=name)
+            tv.column(c, width=int(w * self.scale), stretch=c == "file", anchor=anchor)
+        sb = ttk.Scrollbar(mid, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tv.pack(side="left", fill="both", expand=True)
+        tv.bind("<<TreeviewSelect>>", lambda e: self.show_report_detail())
+        self.fill_report()
+
+    def fill_report(self):
+        """열려 있는 [자세한 결과] 창을 최신 내용으로 채운다 (변환 중에도 하나씩 늘어남)"""
+        if self.report_win is None or not self.report_win.winfo_exists():
+            return
+        tv, chosen = self.report_tree, self.report_tree.selection()
+        tv.delete(*tv.get_children())
+        src = out = 0
+        for i, d in sorted(self.reports.items()):
+            s, o = d.get("src"), d.get("out")
+            if s and o:
+                src, out = src + s["size"], out + o["size"]
+            tv.insert("", "end", iid=str(i), values=(
+                d["name"], core._mb(s["size"]) if s else "-", core._mb(o["size"]) if s and o else "-",
+                core.fmt_saved(core.saved_percent(d)),
+                core.fmt_duration(d["elapsed"]) if d["status"] in ("ok", "copied") else "-",
+                STATUS_TEXT.get(d["status"], d["status"])))
+        if src:
+            pct = core.saved_percent({"src": {"size": src}, "out": {"size": out}})
+            self.report_total.configure(text=f"합계: {core._mb(src)} → {core._mb(out)}   ({core.fmt_saved(pct)}, "
+                                        f"{'절약한' if out <= src else '늘어난'} 용량 {core._mb(abs(src - out))})")
+        else:
+            self.report_total.configure(text="아직 결과가 없습니다. [시작]을 눌러 변환하면 여기에 영상별로 나타납니다.")
+        keep = [x for x in chosen if tv.exists(x)] or list(tv.get_children())[:1]
+        if keep:
+            tv.selection_set(keep[0])
+        self.show_report_detail()
+
+    def show_report_detail(self):
+        t, sel = self.report_text, self.report_tree.selection()
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        if sel and int(sel[0]) in self.reports:
+            d = self.reports[int(sel[0])]
+            t.insert("end", os.path.basename(d["video"]) + "\n", "title")
+            t.insert("end", "\n".join(core.detail_lines(d) + [f"결과: {d['message']}"]))
+        t.configure(state="disabled")
 
     def log_folder_summary(self):
         """폴더가 여러 개일 때 폴더별 결과를 한 줄씩 남긴다"""

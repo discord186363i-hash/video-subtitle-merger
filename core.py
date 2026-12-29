@@ -811,12 +811,72 @@ class keep_awake:
         return False
 
 
+CODEC_NAMES = {"h264": "H.264", "hevc": "H.265", "av1": "AV1", "vp9": "VP9", "mpeg4": "MPEG-4"}
+
+
+def media_summary(info, size):
+    """자세한 결과에 보여 줄 영상 정보"""
+    v, a = info["video"][0], info["audio"]
+    dur = info["duration"]
+    video = source_video_bitrate(info)
+    fps = 0.0
+    try:
+        n, d = str(v.get("avg_frame_rate") or "0/1").split("/")
+        fps = float(n) / float(d)
+    except (ValueError, ZeroDivisionError):
+        pass
+    return {"size": size, "duration": dur, "codec": CODEC_NAMES.get(v.get("codec_name"), v.get("codec_name") or "?"),
+            "width": v.get("width") or 0, "height": v.get("height") or 0, "fps": fps, "video_bps": video,
+            "audio": f"{(a[0].get('codec_name') or '?').upper()} {a[0].get('channels') or '?'}채널" + (f" 외 {len(a) - 1}개" if len(a) > 1 else "")
+                     if a else "없음",
+            "subs": len(info["subs"])}
+
+
+def saved_percent(d):
+    """줄어든 비율(%). 커졌으면 음수, 비교할 수 없으면 None"""
+    s, o = d.get("src"), d.get("out")
+    return (1 - o["size"] / s["size"]) * 100 if s and o and s["size"] else None
+
+
+def fmt_saved(pct):
+    """43.2 → '43.2% 감소', -7 → '7.0% 증가'"""
+    if pct is None:
+        return "-"
+    return "변화 없음" if abs(pct) < 0.05 else f"{abs(pct):.1f}% " + ("감소" if pct > 0 else "증가")
+
+
+def detail_lines(d):
+    """영상 1개의 자세한 결과를 쉬운 말로 여러 줄로 정리한다."""
+    lines = [f"설정: {d['settings']}"] if d.get("settings") else []
+    s, o = d.get("src"), d.get("out")
+    if s and o:
+        lines.append(f"용량: {_mb(s['size'])} → {_mb(o['size'])} ({fmt_saved(saved_percent(d))})")
+    if s and o and "codec" in s and "codec" in o:
+        def pair(name, f):
+            a, b = f(s), f(o)
+            lines.append(f"{name}: {a} → {b}" if a != b else f"{name}: {a} (그대로)")
+        pair("영상 형식", lambda x: x["codec"])
+        pair("화면 크기", lambda x: f"{x['width']}x{x['height']}")
+        pair("1초당 화면 수", lambda x: f"{x['fps']:.2f}".rstrip("0").rstrip("."))
+        pair("화면 데이터 양(1초당)", lambda x: f"{x['video_bps'] / 1e6:.2f}Mbps" if x["video_bps"] else "모름")
+        pair("소리", lambda x: x["audio"])
+        pair("켜고 끄는 자막", lambda x: f"{x['subs']}개")
+        lines.append(f"영상 길이: {fmt_duration(s['duration'])}")
+    if d.get("elapsed") is not None and d.get("status") in ("ok", "copied"):
+        t = f"걸린 시간: {fmt_duration(d['elapsed'])}"
+        if s and s.get("duration") and d["elapsed"] >= 1:
+            t += f" (영상 길이의 {s['duration'] / d['elapsed']:.1f}배 속도)"
+        lines.append(t)
+    return lines
+
+
 def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                 on_progress=lambda f: None, skip_existing=True, tools=None, sub_font=None,
-                ffmpeg_log=None, codec=DEFAULT_CODEC, fast=False):
+                ffmpeg_log=None, codec=DEFAULT_CODEC, fast=False, detail=None):
     """영상 1개 처리. 반환: (상태, 메시지, 결과경로). 상태: ok / copied / skipped
     preset_key가 "copy"면 다시 압축하지 않고 자막만 넣는다(항상 소프트서브).
     codec: 영상 형식. "h264"(기본) / "h265"      fast: 빠른 변환
+    detail: 사전을 주면 원본("src")과 결과("out")의 자세한 정보를 담아 준다.
     sub_font: 하드서브 자막 폰트 파일 경로(.otf/.ttf). None이면 맑은 고딕.
     ffmpeg_log: 리스트를 주면 FFmpeg 상세 로그(폰트 선택 정보 포함)를 담아 준다(검증용)."""
     ffmpeg, ffprobe = tools or (find_tool("ffmpeg"), find_tool("ffprobe"))
@@ -824,14 +884,17 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
         raise UserError("FFmpeg 프로그램을 찾을 수 없습니다.")
     if not os.path.isfile(job.video):
         raise UserError("원본 영상 파일을 찾을 수 없습니다. (이동되었거나 삭제됨)")
+    detail = {} if detail is None else detail
     if skip_existing:
         ex = existing_output(job)
         if ex:
+            detail.update(src={"size": os.path.getsize(job.video)}, out={"size": os.path.getsize(ex)})
             return "skipped", f"이미 결과물이 있어 건너뜀 → {os.path.basename(ex)}", ex
 
     info = probe(ffprobe, job.video)
     if not info["video"]:
         raise UserError("영상 화면(비디오 트랙)이 없는 파일입니다.")
+    detail["src"] = media_summary(info, os.path.getsize(job.video))
     copy = preset_key == "copy"
     if copy:
         sub_mode = "soft"
@@ -864,6 +927,7 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
         def copy_original():
             path = os.path.join(job.out_dir, job.out_base + os.path.splitext(job.video)[1].lower())
             shutil.copy2(job.video, path)
+            detail["out"] = detail["src"]
             return path
 
         if not job.subtitle and info["duration"] >= PRECHECK_MIN_SEC:
@@ -922,6 +986,7 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
             return ("copied", f"이미 충분히 압축된 영상이라 원본을 그대로 복사했습니다 ({_mb(src_size)})",
                     copy_path)
         os.replace(out_tmp, final)
+        detail["out"] = media_summary(chk, out_size)
         on_progress(1.0)
         pct = (1 - out_size / src_size) * 100 if src_size else 0
         size_txt = (f"{_mb(src_size)} → {_mb(out_size)}, {pct:.0f}% 감소" if pct >= 0 else
@@ -1087,6 +1152,9 @@ def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing
     total = float(sum(sizes)) or 1.0
     done = 0.0
     last = [0.0]  # 전체 진행률이 뒤로 가지 않도록
+    settings = PRESETS[preset_key]["label"]
+    if preset_key != "copy":
+        settings += f" / {CODECS[codec]['label']}" + (" / 빠른 변환" if fast else "")
     summary = {"ok": 0, "copied": 0, "skipped": 0, "error": 0, "cancelled": False}
     for i, job in enumerate(jobs):
         if cancel_event.is_set():
@@ -1098,26 +1166,32 @@ def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing
             last[0] = max(last[0], min((done + f * sizes[i]) / total, 1.0))
             callback("progress", index=i, file_fraction=f, overall=last[0])
         name = os.path.basename(job.video)
+        detail, t0 = {"settings": settings, "video": job.video}, time.time()
+
+        def finish(status, msg, detail=detail, t0=t0, i=i):
+            detail.update(status=status, message=msg, elapsed=time.time() - t0)
+            callback("done", index=i, status=status, message=msg, detail=detail)
         try:
             status, msg, out = process_job(job, preset_key, sub_mode, cancel_event, prog,
-                                           skip_existing, tools, sub_font=sub_font, codec=codec, fast=fast)
+                                           skip_existing, tools, sub_font=sub_font, codec=codec, fast=fast, detail=detail)
             summary[status] += 1
-            append_log(job.out_dir, f"[{ {'ok': '성공', 'copied': '원본복사', 'skipped': '건너뜀'}[status] }] {name}: {msg}")
-            callback("done", index=i, status=status, message=msg)
+            finish(status, msg)
+            more = "" if status == "skipped" else "".join(f"\n    - {x}" for x in detail_lines(detail))
+            append_log(job.out_dir, f"[{ {'ok': '성공', 'copied': '원본복사', 'skipped': '건너뜀'}[status] }] {name}: {msg}{more}")
         except Cancelled:
             summary["cancelled"] = True
             append_log(job.out_dir, f"[취소] {name}: 사용자가 작업을 취소했습니다")
-            callback("done", index=i, status="cancelled", message="사용자가 취소했습니다")
+            finish("cancelled", "사용자가 취소했습니다")
             break
         except UserError as e:
             summary["error"] += 1
-            detail = f"\n    (자세한 기술 정보: {e.detail.strip()[-1500:]})" if e.detail else ""
-            append_log(job.out_dir, f"[실패] {name}: {e}{detail}")
-            callback("done", index=i, status="error", message=str(e))
+            tech = f"\n    (자세한 기술 정보: {e.detail.strip()[-1500:]})" if e.detail else ""
+            append_log(job.out_dir, f"[실패] {name}: {e}{tech}")
+            finish("error", str(e))
         except Exception as e:
             summary["error"] += 1
             append_log(job.out_dir, f"[실패] {name}: 예상하지 못한 문제 ({e!r})")
-            callback("done", index=i, status="error", message="예상하지 못한 문제가 생겼습니다.")
+            finish("error", "예상하지 못한 문제가 생겼습니다.")
         done += sizes[i]
         last[0] = max(last[0], min(done / total, 1.0))
         callback("advance", index=i, overall=last[0], remaining_files=len(jobs) - i - 1)

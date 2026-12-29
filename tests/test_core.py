@@ -156,6 +156,30 @@ def test_folders(d):
     check("영상이 겹치지 않음", len(vids) == 3 == len(set(vids)), vids)
 
 
+def test_detail(d):
+    """자세한 결과: 실제 파일과 맞는지, 작업기록.txt에도 남는지"""
+    a = make(d + "/가.mp4", "testsrc2=size=1280x960:rate=25", crf=5)
+    write(d + "/가.srt", srt("자막"))
+    ff("-i", a, "-c:v", "libx264", "-crf", 48, "-c:a", "aac", "-b:a", "24k", d + "/나.mp4")
+    write(d + "/다.mp4", "broken")
+    got = []
+    cb = lambda e, **k: got.append(k["detail"]) if e == "done" else None
+    go = lambda: core.run_batch(core.scan(d), "small", "soft", threading.Event(), cb, True, codec="h265", fast=True)
+    go()
+    x, o = got[0], info_of(d + "/압축완료/가.mkv")
+    check("자세한 결과: 용량이 실제 파일과 같음", (x["src"]["size"], x["out"]["size"]) == (os.path.getsize(a), o["size"]), x)
+    lines = core.detail_lines(x)
+    check("자세한 결과: 형식·크기·자막·설정", all(any(w in l for l in lines) for w in (
+        "H.264 → H.265", "1280x960 → 960x720", "0개 → 1개", "빠른 변환", "감소", "걸린 시간", "1초당 화면 수: 25 (그대로)")), lines)
+    check("자세한 결과: 원본 복사는 변화 없음", got[1]["status"] == "copied" and core.fmt_saved(core.saved_percent(got[1])) == "변화 없음", got[1])
+    check("자세한 결과: 실패도 처리", got[2]["status"] == "error" and core.saved_percent(got[2]) is None, got[2])
+    text = open(d + "/압축완료/작업기록.txt", encoding="utf-8").read()
+    check("작업기록.txt에 자세한 내용", "- 영상 형식: H.264 → H.265" in text and "- 화면 데이터 양" in text, text)
+    got.clear()
+    go()
+    check("자세한 결과: 건너뛴 영상도 용량 비교", got[0]["status"] == "skipped" and got[0]["out"]["size"] == o["size"], got[0])
+
+
 def test_hardsub(d):
     """하드서브 글자가 실제로 화면에 보이는지"""
     v = make(d + "/자막.mp4", "color=blue:size=640x360:rate=25", crf=20)
