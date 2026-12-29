@@ -465,6 +465,10 @@ def probe(ffprobe, path):
     video = [s for s in streams if s.get("codec_type") == "video"
              and not s.get("disposition", {}).get("attached_pic")]
     audio = [s for s in streams if s.get("codec_type") == "audio"]
+    subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+    # 영상 안에 든 자막 전용 글꼴 (이름·종류 정보가 없으면 mkv에 다시 넣을 수 없어 제외)
+    fonts = [s for s in streams if s.get("codec_type") == "attachment"
+             and s.get("tags", {}).get("filename") and s.get("tags", {}).get("mimetype")]
     dur = 0.0
     try:
         dur = float(info.get("format", {}).get("duration", 0) or 0)
@@ -476,7 +480,46 @@ def probe(ffprobe, path):
                 dur = max(dur, float(s.get("duration", 0) or 0))
             except ValueError:
                 pass
-    return {"video": video, "audio": audio, "duration": dur, "raw": info}
+    return {"video": video, "audio": audio, "subs": subs, "fonts": fonts, "duration": dur, "raw": info}
+
+
+# 영상 안에 원래 들어 있던 자막 중 mkv에 그대로 옮길 수 있는 것 / 글자만 옮길 수 있는 것
+_MKV_COPY_SUBS = {"subrip", "ass", "ssa", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
+_MKV_TEXT_SUBS = {"mov_text", "text"}
+
+
+def plan_embedded(info, has_sub, sub_mode):
+    """영상 안에 원래 들어 있던 자막을 어떻게 옮길지 정한다.
+    반환: {"subs": [(트랙 번호, 저장 방식)], "fonts": [트랙 번호], "ext": 결과 확장자, "note": 안내문}"""
+    soft = has_sub and sub_mode == "soft"
+    plan = {"subs": [], "fonts": [], "ext": ".mkv" if soft else ".mp4", "note": ""}
+    subs = info["subs"]
+    if not subs:
+        return plan
+    if has_sub and not soft:
+        # 화면에 새긴 자막과 겹쳐 보이지 않도록 옮기지 않고, 대신 알려 준다
+        plan["note"] = (f"영상 안에 있던 자막 {len(subs)}개는 새긴 자막과 겹치지 않도록 넣지 않음"
+                        "(함께 남기려면 소프트서브 선택)")
+        return plan
+    if not soft and all(s.get("codec_name") == "mov_text" for s in subs):
+        plan["subs"] = [(s["index"], "copy") for s in subs]  # mp4용 자막은 mp4 그대로
+    else:
+        for s in subs:
+            if s.get("codec_name") in _MKV_COPY_SUBS:
+                plan["subs"].append((s["index"], "copy"))
+            elif s.get("codec_name") in _MKV_TEXT_SUBS:
+                plan["subs"].append((s["index"], "srt"))
+        if plan["subs"]:
+            plan["ext"] = ".mkv"  # mp4에는 대부분의 자막을 넣을 수 없다
+            plan["fonts"] = [s["index"] for s in info["fonts"]]
+    n, lost = len(plan["subs"]), len(subs) - len(plan["subs"])
+    notes = []
+    if n:
+        notes.append(f"영상 안에 있던 자막 {n}개 유지")
+    if lost:
+        notes.append(f"영상 안에 있던 자막 {lost}개는 옮길 수 없는 형식이라 빠짐")
+    plan["note"] = ", ".join(notes)
+    return plan
 
 
 _ERROR_MAP = [
@@ -500,10 +543,12 @@ def translate_error(text):
 
 
 def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
-                  font_family=None, loglevel="error", codec=DEFAULT_CODEC):
+                  font_family=None, loglevel="error", codec=DEFAULT_CODEC, embedded=None):
     p = PRESETS[preset_key]
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", loglevel, "-i", job.video]
     soft = bool(sub_name) and sub_mode == "soft"
+    is_mp4 = out_tmp.lower().endswith(".mp4")
+    emb = embedded or {"subs": [], "fonts": []}
     if soft:
         cmd += ["-i", sub_name]
     vf = []
@@ -522,24 +567,34 @@ def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fo
         cmd += ["-map", "0:a"]
     if soft:
         cmd += ["-map", "1:0"]
+    for idx, _c in emb["subs"]:
+        cmd += ["-map", f"0:{idx}"]
+    for idx in emb["fonts"]:
+        cmd += ["-map", f"0:{idx}"]
     cmd += ["-vf", ",".join(vf)]
     if codec == "h265":
         c = CODECS["h265"]
         cmd += ["-c:v", "libx265", "-preset", c["preset"], "-crf", str(c["crf"][preset_key]),
                 "-x265-params", "log-level=error"]
-        if not soft:
+        if is_mp4:
             cmd += ["-tag:v", "hvc1"]  # 아이폰·맥에서도 mp4가 재생되도록
     else:
         cmd += ["-c:v", "libx264", "-preset", p["preset"], "-crf", str(p["crf"])]
     if info["audio"]:
         cmd += ["-c:a", "aac", "-b:a", p["abr"]]
     if soft:
-        cmd += ["-c:s", "ass" if sub_fmt == "ass" else "srt",
+        cmd += ["-c:s:0", "ass" if sub_fmt == "ass" else "srt",
                 "-metadata:s:s:0", "language=kor", "-metadata:s:s:0", "title=한국어",
                 "-disposition:s:0", "default"]
-    else:
+    for i, (_idx, c) in enumerate(emb["subs"], start=1 if soft else 0):
+        cmd += [f"-c:s:{i}", c]
+        if soft:
+            cmd += [f"-disposition:s:{i}", "-default"]  # 새로 넣은 자막이 먼저 나오도록
+    if emb["fonts"]:
+        cmd += ["-c:t", "copy"]
+    if is_mp4:
         cmd += ["-movflags", "+faststart"]
-    cmd += ["-map_chapters", "-1", "-dn", "-progress", "pipe:1", "-nostats", out_tmp]
+    cmd += ["-map_chapters", "0" if embedded else "-1", "-dn", "-progress", "pipe:1", "-nostats", out_tmp]
     return cmd
 
 
@@ -613,9 +668,9 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
     except OSError as e:
         raise UserError("결과 폴더(압축완료)를 만들 수 없습니다. 폴더 권한을 확인해 주세요.", str(e))
 
-    ext = ".mkv" if (job.subtitle and sub_mode == "soft") else ".mp4"
-    final = os.path.join(job.out_dir, job.out_base + ext)
-    out_tmp = os.path.join(job.out_dir, job.out_base + TEMP_MARK + ext)
+    emb = plan_embedded(info, bool(job.subtitle), sub_mode)
+    final = os.path.join(job.out_dir, job.out_base + emb["ext"])
+    out_tmp = os.path.join(job.out_dir, job.out_base + TEMP_MARK + emb["ext"])
     workdir = tempfile.mkdtemp(prefix="vsm_")
     notes = []
     try:
@@ -632,10 +687,18 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                     _install_sub_font(sub_font, workdir)
                     fonts_ok = True
                     notes.append(f"자막 폰트 {family}")
-        cmd = build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
-                            font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error",
-                            codec=codec)
-        rc, err = _run_ffmpeg(cmd, workdir, info["duration"], cancel_event, on_progress)
+        def convert(embedded):
+            cmd = build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
+                                font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error",
+                                codec=codec, embedded=embedded)
+            return _run_ffmpeg(cmd, workdir, info["duration"], cancel_event, on_progress)
+        rc, err = convert(emb)
+        if rc != 0 and emb["subs"] and not (cancel_event is not None and cancel_event.is_set()):
+            # 영상 안의 자막이 망가져서 실패했을 수 있으니, 그 자막 없이 한 번 더 시도
+            rc, err = convert(None)
+            emb["note"] = f"영상 안에 있던 자막 {len(info['subs'])}개는 문제가 있어 넣지 못함"
+        if emb["note"]:
+            notes.append(emb["note"])
         if ffmpeg_log is not None:
             ffmpeg_log.append(err)
         if cancel_event is not None and cancel_event.is_set():
