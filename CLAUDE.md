@@ -34,6 +34,7 @@
 | `fonts/` | 기본 폰트 `Hakgyoansim Geurimilgi OTF R.otf` + `OFL.txt` (사용자가 .otf/.ttf를 넣으면 자막 폰트 목록에 나타남) |
 | `icon.ico` | 프로그램 아이콘 |
 | `build.ps1` | 배포용 zip 빌드 스크립트 (PyInstaller) |
+| `.github/` | 자동 빌드 설정과 점검 스크립트 |
 | `사용방법.txt` | 배포판에 들어가는 사용자 설명서 |
 | `README.md` | 깃허브 첫 화면 (한국어, 다운로드 방법 그림 설명) |
 | `docs/*.png` | README용 화면 사진 (후광/흐름) |
@@ -79,6 +80,11 @@ python app.pyw          # 소스로 실행
 ```
 - PyInstaller one-folder(`--windowed`), `--collect-all tkinterdnd2`. 빌드 후 `fonts/`, `ffmpeg/bin/ffmpeg.exe·ffprobe.exe`, FFmpeg LICENSE, `licenses/`, `사용방법.txt`를 exe 옆에 복사해서 zip.
 - PS 5.1에서 한글이 깨지지 않도록 `build.ps1`은 **UTF-8 BOM**으로 저장해야 함.
+
+**자동 빌드 (GitHub Actions)** — `.github/workflows/build-windows.yml`
+- 프로그램 파일을 `main`이나 `claude/**` 브랜치에 push하면 깃허브의 윈도우 컴퓨터가 zip을 만들고 `.github/scripts/verify_build.py`로 점검합니다.
+- 결과 zip은 실행 기록 페이지의 Artifacts에 30일간 보관됩니다. **다운로드 페이지(Releases)에는 자동으로 공개하지 않습니다.**
+- FFmpeg는 v1.0.0 릴리즈 zip에서 꺼내 씁니다(SHA-256 확인). 그 릴리즈를 지우면 빌드가 안 됩니다. FFmpeg를 바꾸면 `THIRD_PARTY_NOTICES.md`도 함께 고치세요.
 
 **배포판 검증 (배포 전에 필수)** — 소스 폴더와 분리된 임시 폴더에 zip을 풀고, PATH에서 파이썬·FFmpeg를 빼고 실행:
 ```powershell

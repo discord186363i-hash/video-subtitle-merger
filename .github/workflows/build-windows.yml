@@ -1,0 +1,74 @@
+# 윈도우용 배포 zip을 깃허브의 윈도우 컴퓨터에서 자동으로 만들고 점검합니다.
+# 결과물은 실행 기록 페이지의 Artifacts에 30일 동안 보관됩니다. (다운로드 페이지에 공개하지는 않습니다)
+name: 윈도우 실행 파일 만들기
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "claude/**"]
+    paths:
+      - "app.pyw"
+      - "core.py"
+      - "build.ps1"
+      - "requirements.txt"
+      - "icon.ico"
+      - "fonts/**"
+      - "사용방법.txt"
+      - "THIRD_PARTY_NOTICES.md"
+      - ".github/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  # 배포판에 넣을 FFmpeg: 이미 공개한 v1.0.0 zip 안의 것을 그대로 사용 (THIRD_PARTY_NOTICES.md에 적힌 버전)
+  FFMPEG_FROM_TAG: v1.0.0
+  FFMPEG_FROM_ZIP: VideoSubtitleMerger-v1.0.0-windows-x64.zip
+  FFMPEG_FROM_SHA256: 7cd0e90d8527a10822d3ed3b29a788f81c8611d017bca73ddcd7b9d7d2069e31
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: FFmpeg 준비
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          gh release download $env:FFMPEG_FROM_TAG -R $env:GITHUB_REPOSITORY -p $env:FFMPEG_FROM_ZIP -D "$env:RUNNER_TEMP\old"
+          if ($LASTEXITCODE) { throw "v1.0.0 zip을 내려받지 못했습니다." }
+          $zip = "$env:RUNNER_TEMP\old\$env:FFMPEG_FROM_ZIP"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:FFMPEG_FROM_SHA256) { throw "zip 파일이 알고 있던 것과 다릅니다: $hash" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\old\x"
+          $dir = (Get-ChildItem "$env:RUNNER_TEMP\old\x" -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.Parent.FullName
+          "FFMPEG_DIR=$dir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: zip 만들기
+        shell: powershell
+        run: .\build.ps1 -FFmpegDir $env:FFMPEG_DIR
+
+      - name: 만든 zip 점검
+        shell: pwsh
+        run: python .github/scripts/verify_build.py
+
+      - name: zip 보관
+        uses: actions/upload-artifact@v7
+        with:
+          path: release/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
