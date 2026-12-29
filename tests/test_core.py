@@ -319,6 +319,31 @@ def test_hdr(d):
     check("자막만 넣기는 HDR 유지", info_of(o)["v"].get("color_transfer") == "smpte2084", m)
 
 
+def test_gpu(d):
+    """그래픽카드 변환: 카드가 없는 컴퓨터에서는 자동으로 일반 방식, 있으면 실제로 변환"""
+    v = make(d + "/영상.mp4")
+    write(d + "/영상.srt", srt("자막"))
+    g = core.check_gpu(FFMPEG)
+    bad = [w for w in ("Unrecognized option", "Option not found", "Error setting option", "Unable to parse") if w in g["log"]]
+    check(f"그래픽카드 확인 (H.264 {g['h264']}, H.265 {g['h265']})", not bad and (g["h265"] or g["why"]), g)
+    for codec, want in (("h264", "h264"), ("h265", "hevc")):
+        det = {}
+        s, m, o = run(v, codec=codec, gpu=True, detail=det)
+        i = info_of(o)
+        check(f"그래픽카드 {codec}: 안 되면 일반 방식으로 완료", s == "ok" and i["v"]["codec_name"] == want and det["gpu"] == g[codec]
+              and ("그래픽카드 변환" if g[codec] else "일반 방식으로 변환") in m and plays_clean(o), m)
+    real = core.gpu_args   # 카드가 있는 것처럼: 다른 압축기로 바꿔 끼워 나머지 과정을 확인
+    core.gpu_args = lambda c, p: ["-c:v", "libx265" if c == "h265" else "libx264", "-preset", "ultrafast", "-qp", "30"]
+    try:
+        det = {}
+        s, m, o = run(v, codec="h265", gpu=True, fast=True, detail=det)
+    finally:
+        core.gpu_args = real
+    i = info_of(o)
+    check("그래픽카드 성공 시 표시와 mp4 태그", det["gpu"] and "그래픽카드 변환" in m and "빠른" not in m
+          and i["v"]["codec_tag_string"] == "hvc1", m)
+
+
 def test_misc(d):
     v = make(d + "/큰영상.mp4", "testsrc2=size=1280x960:rate=25", dur=6)
     ev = threading.Event()

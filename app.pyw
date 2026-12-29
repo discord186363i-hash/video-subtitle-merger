@@ -52,6 +52,7 @@ OPTION_HELP = """# 한눈에 고르기
 • 빨리 끝내고 싶으면: 「빠른 변환」만 켜기
 • 용량을 가장 줄이고 싶으면: 「H.265」만 켜기
 • 용량과 시간을 모두 챙기려면: 둘 다 켜기
+• NVIDIA 그래픽카드가 있고 아주 빨리 끝내고 싶으면: 「그래픽카드로 변환」 켜기
 
 # ⚡ 빠른 변환
 원리: 영상을 줄이는 방법을 꼼꼼히 찾는 대신, 빨리 찾은 방법으로 바로 줄입니다.
@@ -69,6 +70,14 @@ OPTION_HELP = """# 한눈에 고르기
 # ⚡+📦 둘 다 켜면
 H.265의 작은 용량은 거의 그대로이고, H.265만 켰을 때보다 시간이 20% 정도 줄어듭니다.
 기본 방식과 비슷한 시간에 파일은 30% 정도 더 작아집니다. 재생이 안 될 수 있는 점은 H.265와 같습니다.
+
+# 🎮 그래픽카드로 변환
+원리: NVIDIA 그래픽카드에 들어 있는 영상 전용 장치가 압축을 대신합니다.
+좋은 점: 보통 훨씬 빠르고, 변환하는 동안 컴퓨터가 덜 버벅입니다. H.265와 함께 켜면 효과가 큽니다.
+아쉬운 점: 같은 화질이면 일반 방식보다 파일이 더 커지는 편입니다.
+사용 조건: 쓸 수 있는 NVIDIA 그래픽카드가 있을 때만 켤 수 있습니다. 켤 때마다 자동으로 확인합니다.
+안전장치: 그래픽카드로 변환하지 못한 영상은 자동으로 일반 방식으로 다시 변환합니다.
+「빠른 변환」은 일반 방식에만 해당되어, 그래픽카드를 켜면 쓰이지 않습니다.
 
 # 알아두세요
 • 용량이 큰 고화질 원본일수록 효과가 큽니다.
@@ -199,6 +208,8 @@ class App:
         self.preset = tk.StringVar(value=self.settings.get("preset") if self.settings.get("preset") in core.PRESETS else "balanced")
         self.codec = tk.StringVar(value=self.settings.get("codec") if self.settings.get("codec") in core.CODECS else core.DEFAULT_CODEC)
         self.fast = tk.BooleanVar(value=bool(self.settings.get("fast", False)))
+        self.gpu = tk.BooleanVar(value=bool(self.settings.get("gpu", False)))
+        self.gpu_ok = None   # 그래픽카드 확인 결과 (None이면 확인 중)
         self.sub_mode = tk.StringVar(value=self.settings.get("sub_mode") if self.settings.get("sub_mode") in core.SUB_MODES else "hard")
         self.skip_existing = tk.BooleanVar(value=bool(self.settings.get("skip_existing", True)))
         self.theme_var = tk.StringVar(value=self.theme_name)
@@ -233,6 +244,7 @@ class App:
         self.root.after(60, lambda: self.set_titlebar(THEMES[self.theme_name]))
         if self.ui_font_note:
             self.log(self.ui_font_note, "error")
+        threading.Thread(target=lambda: self.q.put(("gpucheck", {"result": core.check_gpu(self.ffmpeg)})), daemon=True).start()
         threading.Thread(target=lambda: self.q.put(("newversion", {"tag": find_new_version()})), daemon=True).start()
         if not (self.ffmpeg and self.ffprobe):
             self.log("FFmpeg(영상 변환 도구)를 찾을 수 없습니다. 설치 후 다시 실행해 주세요.", "error")
@@ -397,15 +409,17 @@ class App:
         r3 = self.extra_row = ttk.Frame(f3, style="Card.TFrame")
         r3.pack(fill="x", padx=10, pady=(3, 10))
         ttk.Label(r3, text="추가 옵션", style="CardBold.TLabel", width=9).pack(side="left")
-        self.cb_fast = ttk.Checkbutton(r3, text="빠른 변환 (파일이 조금 커짐)", variable=self.fast,
+        self.cb_fast = ttk.Checkbutton(r3, text="빠른 변환 (조금 커짐)", variable=self.fast,
                                        style="Card.TCheckbutton", command=self.save_now)
-        self.cb_codec = ttk.Checkbutton(r3, text="H.265로 용량 더 줄이기 (느림)", variable=self.codec,
+        self.cb_codec = ttk.Checkbutton(r3, text="H.265로 용량 더 줄이기", variable=self.codec,
                                         onvalue="h265", offvalue=core.DEFAULT_CODEC, style="Card.TCheckbutton",
                                         command=self.on_codec)
-        self.cb_skip = ttk.Checkbutton(r3, text="이미 만든 결과물은 건너뛰기", variable=self.skip_existing,
+        self.cb_skip = ttk.Checkbutton(r3, text="만든 결과물 건너뛰기", variable=self.skip_existing,
                                        style="Card.TCheckbutton", command=self.save_now)
-        for cb in (self.cb_fast, self.cb_codec, self.cb_skip):
-            cb.pack(side="left", padx=(4, 14))
+        self.cb_gpu = ttk.Checkbutton(r3, text="그래픽카드로 변환", variable=self.gpu, state="disabled",
+                                      style="Card.TCheckbutton", command=self.on_gpu)
+        for cb in (self.cb_fast, self.cb_codec, self.cb_gpu, self.cb_skip):
+            cb.pack(side="left", padx=(4, 10))
             self.opt_widgets.append(cb)
 
         # 4. 실행 / 진행률
@@ -876,8 +890,10 @@ class App:
         copy = self.preset.get() == "copy"  # 자막만 넣을 때는 소프트서브만 가능
         hard = self.sub_mode.get() == "hard" and not copy
         if not self.is_running():
-            for w in self.sub_radios + [self.cb_fast, self.cb_codec]:
+            for w in self.sub_radios + [self.cb_codec]:
                 w.configure(state="disabled" if copy else "normal")
+            self.cb_gpu.configure(state="normal" if self.gpu_ready() and not copy else "disabled")
+            self.cb_fast.configure(state="disabled" if copy or self.use_gpu() else "normal")
             st = "readonly" if hard else "disabled"
             self.font_combo.configure(state=st)
             self.btn_font_file.configure(state="normal" if hard else "disabled")
@@ -892,15 +908,29 @@ class App:
         if save:
             self.save_now()
 
+    def gpu_ready(self):
+        """지금 고른 영상 형식을 그래픽카드로 변환할 수 있는지"""
+        return bool(self.gpu_ok and self.gpu_ok[self.codec.get()])
+
+    def use_gpu(self):
+        return bool(self.gpu.get()) and self.gpu_ready()
+
+    def on_gpu(self):
+        if self.gpu.get():
+            self.log("그래픽카드로 변환합니다. 보통 훨씬 빠르지만 파일이 조금 더 커질 수 있습니다. "
+                     "(이때 「빠른 변환」은 쓰이지 않습니다)")
+        self.on_sub_mode()
+
     def on_codec(self):
         if self.codec.get() == "h265":
             self.log("H.265는 용량이 더 작지만 변환이 더 오래 걸리고, 오래된 TV·기기에서는 재생되지 않을 수 있습니다. "
                      "영상 1개로 먼저 시험해 보세요.")
-        self.save_now()
+        self.on_sub_mode()
 
     def save_now(self):
         self.settings.update({"theme": self.theme_name, "sub_font": self.sub_font_path,
                               "preset": self.preset.get(), "codec": self.codec.get(), "fast": bool(self.fast.get()),
+                              "gpu": bool(self.gpu.get()),
                               "sub_mode": self.sub_mode.get(),
                               "skip_existing": bool(self.skip_existing.get())})
         save_settings(self.settings)
@@ -1065,6 +1095,7 @@ class App:
             messagebox.showinfo(APP_TITLE, "먼저 영상이 들어 있는 폴더를 추가해 주세요.")
             return
         p, m, c, fast = self.preset.get(), self.sub_mode.get(), self.codec.get(), bool(self.fast.get())
+        gpu = self.use_gpu() and p != "copy"
         if p == "copy":
             m = "soft"
         sub_font = self.sub_font_path if (m == "hard" and self.sub_font_path) else None
@@ -1084,7 +1115,8 @@ class App:
         self.file_start = None
         self.cur_index = None
         fnt = (" / 자막 폰트: " + core.font_label(sub_font)) if sub_font else ""
-        how = "" if p == "copy" else f" / {core.CODECS[c]['label']}" + (" / 빠른 변환" if fast else "")
+        how = "" if p == "copy" else f" / {core.CODECS[c]['label']}" + (
+            " / 그래픽카드" if gpu else " / 빠른 변환" if fast else "")
         self.log(f"작업 시작: {len(self.jobs)}개 / {core.PRESETS[p]['label']}{how} / {core.SUB_MODES[m]}{fnt}")
         jobs = list(self.jobs)
         skip = self.skip_existing.get()
@@ -1094,7 +1126,7 @@ class App:
 
         def work():
             try:
-                core.run_batch(jobs, p, m, self.cancel_event, cb, skip, sub_font=sub_font, codec=c, fast=fast)
+                core.run_batch(jobs, p, m, self.cancel_event, cb, skip, sub_font=sub_font, codec=c, fast=fast, gpu=gpu)
             except Exception:
                 self.q.put(("crash", {"text": traceback.format_exc()}))
                 self.q.put(("finished", {"summary": None}))
@@ -1209,6 +1241,14 @@ class App:
             self.overall_label.config(text=f"전체 진행률 {ov * 100:.0f}%")
             left = d.get("remaining_files", 0)
             self.queue_label.config(text=f"남은 영상 {left}개 / 전체 {total}개")
+        elif event == "gpucheck":
+            r = self.gpu_ok = d["result"]
+            if r["h264"] or r["h265"]:
+                self.log("그래픽카드 변환을 쓸 수 있습니다. 「추가 옵션」의 '그래픽카드로 변환'을 켜 보세요."
+                         if not self.gpu.get() else "그래픽카드 변환을 쓸 준비가 되었습니다.", "ok")
+            elif self.gpu.get() or "드라이버" in r["why"]:  # 쓰려던 사람에게만 알린다
+                self.log("그래픽카드 변환을 쓸 수 없어 일반 방식으로 변환합니다. " + r["why"], "error")
+            self.on_sub_mode(save=False)
         elif event == "newversion":
             self.new_version = d["tag"]
             if d["tag"]:

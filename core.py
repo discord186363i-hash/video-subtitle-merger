@@ -53,6 +53,10 @@ DEFAULT_CODEC = "h264"
 # 빠른 변환: 속도가 빠른 대신 파일이 조금 커지는 설정. 화질 점수(SSIM)가 원래 프리셋과 비슷해지는 crf를 쓴다.
 FAST = {"h264": {"preset": "veryfast", "crf": {"high": 19, "balanced": 21, "small": 26}},
         "h265": {"preset": "veryfast", "crf": {"high": 20, "balanced": 23, "small": 27}}}
+# 그래픽카드(NVIDIA NVENC) 변환의 화질 값. 숫자가 작을수록 화질이 좋고 용량이 크다.
+# 자동 시험 컴퓨터에는 그래픽카드가 없어 어림값이다. 실제 카드로 재면 이 숫자만 고치면 된다.
+GPU_CQ = {"h264": {"high": 21, "balanced": 25, "small": 30}, "h265": {"high": 24, "balanced": 28, "small": 32}}
+_gpu_basic = set()        # 고급 설정을 지원하지 않는 옛날 카드라서 기본 설정만 쓸 형식
 # 미리 검사: 자막 없는 긴 영상은 몇 군데만 먼저 압축해 보고, 줄지 않을 영상이면 바로 원본을 복사한다
 PRECHECK_MIN_SEC = 180    # 이보다 짧은 영상은 그냥 변환
 PRECHECK_SEC = 5          # 한 군데 길이
@@ -620,9 +624,49 @@ def hdr_filter(info):
             "zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=limited,format=yuv420p")
 
 
+def gpu_args(codec, preset_key):
+    """그래픽카드로 압축할 때의 FFmpeg 설정"""
+    args = ["-c:v", "hevc_nvenc" if codec == "h265" else "h264_nvenc", "-preset", "p5", "-tune", "hq",
+            "-rc", "vbr", "-cq", str(GPU_CQ[codec][preset_key]), "-b:v", "0"]
+    if codec not in _gpu_basic:
+        args += ["-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "20", "-bf", "3", "-b_ref_mode", "middle"]
+    return args
+
+
+def check_gpu(ffmpeg=None):
+    """짧은 화면을 실제로 압축해 보고 그래픽카드 변환을 쓸 수 있는지 확인한다.
+    반환: {"h264": 가능 여부, "h265": 가능 여부, "why": 안 되는 이유(쉬운 말), "log": FFmpeg 기록}"""
+    ffmpeg = ffmpeg or find_tool("ffmpeg")
+    res = {"h264": False, "h265": False, "why": "", "log": ""}
+    if not ffmpeg:
+        return res
+    for codec in ("h264", "h265"):
+        for basic in (False, True):
+            (_gpu_basic.add if basic else _gpu_basic.discard)(codec)
+            try:
+                r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                    "testsrc2=size=640x360:rate=25:duration=1", "-vf", "format=yuv420p",
+                                    *gpu_args(codec, "balanced"), "-f", "null", "-"],
+                                   capture_output=True, creationflags=NO_WINDOW, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                res["log"] += repr(e)
+                break
+            if r.returncode == 0:
+                res[codec] = True
+                break
+            res["log"] += r.stderr.decode("utf-8", "replace")
+    if not (res["h264"] and res["h265"]):
+        low = res["log"].lower()
+        if "api version" in low or "nvidia driver" in low:
+            res["why"] = "그래픽카드 드라이버가 오래되었습니다. NVIDIA 드라이버를 최신으로 올린 뒤 다시 켜 주세요."
+        else:
+            res["why"] = "이 컴퓨터에서 쓸 수 있는 NVIDIA 그래픽카드를 찾지 못했습니다."
+    return res
+
+
 def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
                   font_family=None, loglevel="error", codec=DEFAULT_CODEC, embedded=None,
-                  fast=False, segment=None):
+                  fast=False, segment=None, gpu=False):
     """segment=(시작 초, 길이 초)를 주면 그 부분만 변환한다(미리 검사용)."""
     p = PRESETS[preset_key]
     copy = preset_key == "copy"
@@ -666,9 +710,13 @@ def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fo
             speed, crf = CODECS["h265"]["preset"], CODECS["h265"]["crf"][preset_key]
         if fast:
             speed, crf = FAST[codec]["preset"], FAST[codec]["crf"][preset_key]
-        cmd += ["-c:v", "libx265" if codec == "h265" else "libx264", "-preset", speed, "-crf", str(crf)]
+        if gpu:
+            cmd += gpu_args(codec, preset_key)
+        else:
+            cmd += ["-c:v", "libx265" if codec == "h265" else "libx264", "-preset", speed, "-crf", str(crf)]
         if codec == "h265":
-            cmd += ["-x265-params", "log-level=error"]
+            if not gpu:
+                cmd += ["-x265-params", "log-level=error"]
             if is_mp4:
                 cmd += ["-tag:v", "hvc1"]  # 아이폰·맥에서도 mp4가 재생되도록
         limit = source_video_bitrate(info) if sub_name else 0
@@ -768,7 +816,7 @@ def _source_bytes(ffprobe, path, info, start, sec):
     return total
 
 
-def compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir, cancel_event):
+def compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir, cancel_event, gpu=False):
     """몇 군데만 실제 설정으로 압축해 보고 (압축 결과 / 원본) 용량 비율을 돌려준다. 알 수 없으면 None"""
     video_only = dict(info, audio=[])
     sample = os.path.join(workdir, "sample.mkv")
@@ -776,7 +824,7 @@ def compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir,
     for n, pos in enumerate(PRECHECK_POINTS):
         start = info["duration"] * pos
         cmd = build_command(ffmpeg, job, video_only, preset_key, "hard", None, None, False, sample,
-                            codec=codec, fast=fast, segment=(start, PRECHECK_SEC))
+                            codec=codec, fast=fast, segment=(start, PRECHECK_SEC), gpu=gpu)
         rc, _err = _run_ffmpeg(cmd, workdir, 0, cancel_event, lambda f: None)
         if rc != 0 or (cancel_event is not None and cancel_event.is_set()):
             return None
@@ -847,6 +895,8 @@ def fmt_saved(pct):
 
 def detail_lines(d):
     """영상 1개의 자세한 결과를 쉬운 말로 여러 줄로 정리한다."""
+    if "gpu" in d and "그래픽카드" in d.get("settings", "") and not d["gpu"]:
+        d = dict(d, settings=d["settings"] + " (이 영상은 그래픽카드로 되지 않아 일반 방식으로 변환)")
     lines = [f"설정: {d['settings']}"] if d.get("settings") else []
     s, o = d.get("src"), d.get("out")
     if s and o:
@@ -872,10 +922,11 @@ def detail_lines(d):
 
 def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                 on_progress=lambda f: None, skip_existing=True, tools=None, sub_font=None,
-                ffmpeg_log=None, codec=DEFAULT_CODEC, fast=False, detail=None):
+                ffmpeg_log=None, codec=DEFAULT_CODEC, fast=False, detail=None, gpu=False):
     """영상 1개 처리. 반환: (상태, 메시지, 결과경로). 상태: ok / copied / skipped
     preset_key가 "copy"면 다시 압축하지 않고 자막만 넣는다(항상 소프트서브).
     codec: 영상 형식. "h264"(기본) / "h265"      fast: 빠른 변환
+    gpu: 그래픽카드로 변환(빠른 변환보다 우선). 실패하면 일반 방식으로 다시 변환한다.
     detail: 사전을 주면 원본("src")과 결과("out")의 자세한 정보를 담아 준다.
     sub_font: 하드서브 자막 폰트 파일 경로(.otf/.ttf). None이면 맑은 고딕.
     ffmpeg_log: 리스트를 주면 FFmpeg 상세 로그(폰트 선택 정보 포함)를 담아 준다(검증용)."""
@@ -931,19 +982,25 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
             return path
 
         if not job.subtitle and info["duration"] >= PRECHECK_MIN_SEC:
-            ratio = compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir, cancel_event)
+            ratio = compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir, cancel_event, gpu)
             if cancel_event is not None and cancel_event.is_set():
                 raise Cancelled()
             if ratio is not None and ratio >= PRECHECK_SKIP:
                 return ("copied", "미리 검사해 보니 압축해도 줄지 않는 영상이라 원본을 그대로 복사했습니다 "
                         f"({_mb(os.path.getsize(job.video))})", copy_original())
 
+        use_gpu = gpu and not copy
+
         def convert(embedded, src=info):
             cmd = build_command(ffmpeg, job, src, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
                                 font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error",
-                                codec=codec, embedded=embedded, fast=fast)
+                                codec=codec, embedded=embedded, fast=fast, gpu=use_gpu)
             return _run_ffmpeg(cmd, workdir, info["duration"], cancel_event, on_progress)
         rc, err = convert(emb)
+        if rc != 0 and use_gpu and not (cancel_event is not None and cancel_event.is_set()):
+            use_gpu = False
+            notes.append("그래픽카드로는 되지 않아 일반 방식으로 변환")
+            rc, err = convert(emb)
         if rc != 0 and emb["subs"] and not (cancel_event is not None and cancel_event.is_set()):
             # 영상 안의 자막이 망가져서 실패했을 수 있으니, 그 자막 없이 한 번 더 시도
             rc, err = convert(None)
@@ -998,12 +1055,15 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
         else:
             if codec != DEFAULT_CODEC:
                 notes.append(CODECS[codec]["label"] + " 형식")
-            if fast:
+            if use_gpu:
+                notes.append("그래픽카드 변환")
+            elif fast:
                 notes.append("빠른 변환")
             if hdr:
                 notes.append("HDR 영상이라 일반 색으로 바꿈")
         if notes:
             msg += " · " + ", ".join(notes)
+        detail["gpu"] = use_gpu
         return "ok", msg, final
     except (UserError, Cancelled):
         _safe_remove(out_tmp)
@@ -1135,13 +1195,13 @@ class TimeEstimator:
 
 
 def run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing=True, sub_font=None,
-              codec=DEFAULT_CODEC, fast=False):
+              codec=DEFAULT_CODEC, fast=False, gpu=False):
     """여러 영상을 순서대로 처리. callback(event, **data)로 진행 상황을 알린다."""
     with keep_awake():  # 오래 걸려도 컴퓨터가 절전으로 들어가지 않게
-        return _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing, sub_font, codec, fast)
+        return _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing, sub_font, codec, fast, gpu)
 
 
-def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing, sub_font, codec, fast):
+def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing, sub_font, codec, fast, gpu):
     tools = (find_tool("ffmpeg"), find_tool("ffprobe"))
     sizes = []
     for j in jobs:
@@ -1154,7 +1214,7 @@ def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing
     last = [0.0]  # 전체 진행률이 뒤로 가지 않도록
     settings = PRESETS[preset_key]["label"]
     if preset_key != "copy":
-        settings += f" / {CODECS[codec]['label']}" + (" / 빠른 변환" if fast else "")
+        settings += f" / {CODECS[codec]['label']}" + (" / 그래픽카드" if gpu else " / 빠른 변환" if fast else "")
     summary = {"ok": 0, "copied": 0, "skipped": 0, "error": 0, "cancelled": False}
     for i, job in enumerate(jobs):
         if cancel_event.is_set():
@@ -1173,7 +1233,7 @@ def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing
             callback("done", index=i, status=status, message=msg, detail=detail)
         try:
             status, msg, out = process_job(job, preset_key, sub_mode, cancel_event, prog,
-                                           skip_existing, tools, sub_font=sub_font, codec=codec, fast=fast, detail=detail)
+                                           skip_existing, tools, sub_font=sub_font, codec=codec, fast=fast, detail=detail, gpu=gpu)
             summary[status] += 1
             finish(status, msg)
             more = "" if status == "skipped" else "".join(f"\n    - {x}" for x in detail_lines(detail))

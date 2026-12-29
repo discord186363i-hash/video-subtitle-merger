@@ -55,6 +55,7 @@
 - **영상 형식** (`core.CODECS`): H.264(기본) / H.265(화면의 "H.265로 용량 더 줄이기" 체크박스). H.265는 프리셋마다 별도 CRF(21/24/28)를 쓰고, mp4에는 `hvc1` 태그를 붙임(애플 기기 재생용).
   `copy`는 압축 안 함(자막만 넣기, 항상 소프트서브). 5.1/7.1채널 소리는 `SURROUND_ABR`로 용량을 더 줌.
 - **빠른 변환** (`core.FAST`): veryfast 프리셋 + 화질이 비슷해지는 별도 CRF. 기본은 꺼짐.
+- **그래픽카드 변환** (`core.gpu_args`, `check_gpu`, `GPU_CQ`): NVIDIA NVENC. 켤 때 실제로 짧게 압축해 보고 가능할 때만 체크 가능. 실패한 영상은 일반 방식으로 자동 재시도. `fast`보다 우선.
 - **미리 검사** (`core.compress_ratio`): 자막 없는 180초 이상 영상은 최대 4곳×5초를 실제 설정으로 압축해 보고, 원본의 1.15배 이상이면 바로 원본 복사.
 - **용량 상한**: 자막이 있는 영상은 원본 영상 비트레이트를 `-maxrate`로 걸어 크게 불어나지 않게 함.
 - **HDR** (`core.hdr_filter`): PQ/HLG 영상은 자막을 새기기 전에 일반 색(bt709)으로 변환. **절전 방지** (`core.keep_awake`).
@@ -68,7 +69,7 @@
 - **하드서브 커스텀 폰트**: `fonts/` 목록 또는 [폰트 파일 선택]. 미설치 폰트도 FFmpeg `fontsdir`로 사용.
   선택 즉시 `check_sub_font`가 FFmpeg로 1프레임 시험해서 실제 사용된 폰트를 확인(Arial 대체 여부 검사).
 - **시간 표시**: 경과 / `약 MM:SS 남음` / `오후 2:15 완료 예정` / 현재 파일 진행률 / 남은 파일 수. 초반엔 "계산 중…".
-- **설정 저장**: `%APPDATA%\영상자막합병기\settings.json` (theme, sub_font, preset, codec, fast, sub_mode, skip_existing). 오류 기록도 같은 폴더 `오류기록.txt`.
+- **설정 저장**: `%APPDATA%\영상자막합병기\settings.json` (theme, sub_font, preset, codec, fast, gpu, sub_mode, skip_existing). 오류 기록도 같은 폴더 `오류기록.txt`.
 
 ## 개발 환경 (포맷 후 다시 준비하기)
 ```powershell
