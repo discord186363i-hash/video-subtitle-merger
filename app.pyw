@@ -35,7 +35,7 @@ except Exception:
     ctypes = None
 
 APP_TITLE = "영상 자막 합병기"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 RELEASES_URL = "https://github.com/discord186363i-hash/video-subtitle-merger/releases/latest"
 LATEST_API = "https://api.github.com/repos/discord186363i-hash/video-subtitle-merger/releases/latest"
 STATUS_TEXT = {"ok": "완료", "copied": "완료(원본 복사)", "skipped": "건너뜀",
@@ -162,7 +162,10 @@ class App:
         self.theme_name = self.settings.get("theme") if self.settings.get("theme") in THEMES else "glow"
         self.setup_fonts()
 
-        self.folder = tk.StringVar()
+        self.folder = tk.StringVar()   # 폴더 칸에 보이는 글자
+        self.folders = []              # 작업할 폴더들
+        self.job_folder = []
+        self.batch_done = False        # 목록의 작업을 끝까지 마쳤는지
         self.preset = tk.StringVar(value=self.settings.get("preset") if self.settings.get("preset") in core.PRESETS else "balanced")
         self.codec = tk.StringVar(value=self.settings.get("codec") if self.settings.get("codec") in core.CODECS else core.DEFAULT_CODEC)
         self.fast = tk.BooleanVar(value=bool(self.settings.get("fast", False)))
@@ -282,12 +285,14 @@ class App:
         row.pack(fill="x", padx=10, pady=(8, 6))
         self.folder_entry = ttk.Entry(row, textvariable=self.folder, state="readonly", font=self.f_base)
         self.folder_entry.pack(side="left", fill="x", expand=True, ipady=3)
-        self.btn_pick = ttk.Button(row, text="📁 폴더 선택", command=self.pick_folder)
+        self.btn_pick = ttk.Button(row, text="📁 폴더 추가", command=self.pick_folder)
         self.btn_pick.pack(side="left", padx=(8, 0))
+        self.btn_remove = ttk.Button(row, text="➖ 폴더 빼기", command=self.on_remove)
+        self.btn_remove.pack(side="left", padx=(8, 0))
         self.btn_rescan = ttk.Button(row, text="🔄 다시 찾기", command=self.rescan)
         self.btn_rescan.pack(side="left", padx=(8, 0))
-        drop_text = ("여기에 폴더를 끌어다 놓아도 됩니다" if HAS_DND
-                     else "[폴더 선택] 버튼을 눌러 폴더를 고르세요")
+        drop_text = ("여기에 폴더를 끌어다 놓아도 됩니다 (여러 개도 한 번에)" if HAS_DND
+                     else "[폴더 추가] 버튼을 눌러 폴더를 고르세요")
         self.drop = tk.Label(f1, text="📂  " + drop_text, relief="flat", bd=0, font=self.f_base,
                              pady=int(8 * self.scale), highlightthickness=1)
         self.drop.pack(fill="x", padx=10, pady=(0, 10))
@@ -310,7 +315,7 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         self.count_row = ttk.Frame(self.root)
         self.btn_log = ttk.Button(self.count_row, text="📝 작업 기록 보기", command=self.toggle_log)
-        self.count_label = ttk.Label(self.count_row, text="폴더를 선택하면 영상을 자동으로 찾아 보여줍니다.",
+        self.count_label = ttk.Label(self.count_row, text="폴더를 추가하면 영상을 자동으로 찾아 보여줍니다.",
                                      style="Sub.TLabel")
 
         # 3. 설정
@@ -872,59 +877,121 @@ class App:
         self.logbox.configure(state="disabled")
 
     def pick_folder(self):
-        d = filedialog.askdirectory(title="영상이 들어 있는 폴더를 선택하세요")
+        d = filedialog.askdirectory(title="영상이 들어 있는 폴더를 선택하세요 (여러 번 눌러 더 추가할 수 있습니다)")
         if d:
-            self.set_folder(os.path.normpath(d))
+            self.add_folders([d])
 
     def on_drop(self, event):
         if self.is_running():
             return
-        paths = self.root.tk.splitlist(event.data)
-        if not paths:
-            return
-        p = paths[0]
-        if os.path.isfile(p):
-            p = os.path.dirname(p)
-        if os.path.isdir(p):
-            self.set_folder(os.path.normpath(p))
+        paths = [os.path.dirname(p) if os.path.isfile(p) else p for p in self.root.tk.splitlist(event.data)]
+        self.add_folders([p for p in paths if os.path.isdir(p)])
 
-    def set_folder(self, path):
-        if core.is_output_folder(path):
+    def add_folders(self, paths):
+        """작업할 폴더를 목록에 더한다 (여러 개 가능)"""
+        if self.is_running() or not paths:
+            return
+        folders = [] if self.batch_done else list(self.folders)  # 다 끝난 폴더는 새 작업에 섞지 않는다
+        refused, changed = False, False
+        for p in dict.fromkeys(os.path.normpath(p) for p in paths):
+            if core.is_output_folder(p):
+                refused = True
+                continue
+            folders, result = core.add_folder(folders, p)
+            if result == "already":
+                self.log(f"이미 목록에 들어 있는 폴더입니다: {p}")
+            else:
+                changed = True
+                if result == "merged":
+                    self.log(f"목록에 있던 하위 폴더를 '{p}' 하나로 합쳤습니다.")
+        if changed:
+            if self.batch_done and self.folders:
+                self.log("작업이 끝난 폴더는 목록에서 빼고 새로 시작합니다.")
+            self.set_folders(folders)
+        if refused:
             messagebox.showwarning(APP_TITLE, f"'{core.OUTPUT_DIR_NAME}' 폴더는 결과물이 저장되는 곳이라 "
                                    "작업 대상으로 고를 수 없습니다.\n원본 영상이 있는 폴더를 골라 주세요.")
-            return
-        self.folder.set(path)
+
+    def set_folders(self, folders):
+        self.folders = list(folders)
+        names = core.folder_names(self.folders)
+        self.folder.set(self.folders[0] if len(names) == 1 else
+                        f"폴더 {len(names)}개: " + ", ".join(names) if names else "")
         self.rescan()
+
+    def popup(self, button, items):
+        """단추 아래에 고르는 목록을 띄운다. items: [(글자, 할 일)], None은 구분선"""
+        P = self.P
+        m = tk.Menu(self.root, tearoff=0, font=self.f_base, bg=P["card"], fg=P["fg"],
+                    activebackground=P["accent"], activeforeground=P["on_accent"])
+        for it in items:
+            if it is None:
+                m.add_separator()
+            else:
+                m.add_command(label=it[0], command=it[1])
+        self.menu = m
+        try:
+            m.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        finally:
+            m.grab_release()
+
+    def remove_items(self):
+        """[폴더 빼기]를 눌렀을 때 고를 수 있는 것들"""
+        items = [(f"빼기:  {f}", lambda f=f: self.set_folders([x for x in self.folders if x != f])) for f in self.folders]
+        return items + [None, ("모두 비우기", lambda: self.set_folders([]))]
+
+    def on_remove(self):
+        if self.is_running():
+            return
+        if not self.folders:
+            messagebox.showinfo(APP_TITLE, "목록에 폴더가 없습니다. 먼저 폴더를 추가해 주세요.")
+        elif len(self.folders) == 1:
+            self.set_folders([])
+        else:
+            self.popup(self.btn_remove, self.remove_items())
 
     def rescan(self):
         if self.is_running():
             return
-        folder = self.folder.get()
+        self.batch_done = False
         self.tree.delete(*self.tree.get_children())
         self.jobs = []
-        if not folder:
-            return
-        if not os.path.isdir(folder):
-            messagebox.showwarning(APP_TITLE, "폴더를 찾을 수 없습니다.")
+        self.job_folder = []  # 영상마다 어느 폴더에서 왔는지 (self.folders의 순서)
+        if not self.folders:
+            self.count_label.config(text="폴더를 추가하면 영상을 자동으로 찾아 보여줍니다.")
+            self.reset_progress_view()
             return
         self.root.config(cursor="watch")
         self.root.update_idletasks()
+        names = core.folder_names(self.folders)
         try:
-            self.jobs = core.scan(folder)
-        except Exception as e:
-            self.log(f"폴더를 읽는 중 문제가 생겼습니다: {e}", "error")
+            for n, folder in enumerate(self.folders):
+                if not os.path.isdir(folder):
+                    self.log(f"폴더를 찾을 수 없어 건너뜁니다: {folder}", "error")
+                    continue
+                try:
+                    found = core.scan(folder)
+                except Exception as e:
+                    self.log(f"폴더를 읽는 중 문제가 생겼습니다: {folder} ({e})", "error")
+                    continue
+                self.jobs += found
+                self.job_folder += [n] * len(found)
+                self.log(f"폴더 탐색: {folder} → 영상 {len(found)}개")
         finally:
             self.root.config(cursor="")
         for i, j in enumerate(self.jobs):
-            rel = os.path.relpath(j.video, folder)
+            n = self.job_folder[i]
+            rel = os.path.relpath(j.video, self.folders[n])
+            if len(self.folders) > 1:
+                rel = os.path.join(names[n], rel)
             sub = os.path.basename(j.subtitle) if j.subtitle else "-"
             self.tree.insert("", "end", iid=str(i), values=(j.label_for(self.preset.get()), rel, sub, "대기"),
                              tags=("sub" if j.subtitle else "single",))
         n_sub = sum(1 for j in self.jobs if j.subtitle)
-        self.count_label.config(text=f"영상 {len(self.jobs)}개를 찾았습니다  "
+        where = f"폴더 {len(self.folders)}개에서 " if len(self.folders) > 1 else ""
+        self.count_label.config(text=f"{where}영상 {len(self.jobs)}개를 찾았습니다  "
                                      f"(짝 자막 있음 {n_sub}개 / 없음 {len(self.jobs) - n_sub}개)"
-                                     if self.jobs else "이 폴더에서 영상 파일을 찾지 못했습니다.")
-        self.log(f"폴더 탐색: {folder} → 영상 {len(self.jobs)}개")
+                                     if self.jobs else "고른 폴더에서 영상 파일을 찾지 못했습니다.")
         self.reset_progress_view()
 
     def reset_progress_view(self):
@@ -943,7 +1010,7 @@ class App:
 
     def set_running(self, running):
         st = "disabled" if running else "normal"
-        for w in [self.btn_start, self.btn_pick, self.btn_rescan] + self.opt_widgets:
+        for w in [self.btn_start, self.btn_pick, self.btn_remove, self.btn_rescan] + self.opt_widgets:
             w.configure(state=st)
         self.btn_cancel.configure(state="normal" if running else "disabled")
         if not running:
@@ -958,7 +1025,7 @@ class App:
                 messagebox.showerror(APP_TITLE, "FFmpeg(영상 변환 도구)를 찾을 수 없어 시작할 수 없습니다.")
                 return
         if not self.jobs:
-            messagebox.showinfo(APP_TITLE, "먼저 영상이 들어 있는 폴더를 선택해 주세요.")
+            messagebox.showinfo(APP_TITLE, "먼저 영상이 들어 있는 폴더를 추가해 주세요.")
             return
         p, m, c, fast = self.preset.get(), self.sub_mode.get(), self.codec.get(), bool(self.fast.get())
         if p == "copy":
@@ -1143,24 +1210,35 @@ class App:
             if s["error"]:
                 body += f"\n\n실패 이유는 아래 '작업 기록' 칸과\n각 폴더의 '{core.OUTPUT_DIR_NAME}\\{core.LOG_FILE_NAME}'에 적혀 있습니다."
             self.current_label.config(text=head)
+            self.batch_done = not s["cancelled"] and not s["error"]
             self.log(head + " " + " / ".join(x for x in body.split("\n")[:4] if x))
+            if len(self.folders) > 1:
+                self.log_folder_summary()
             messagebox.showinfo(APP_TITLE, head + "\n\n" + body)
 
     def open_result(self):
-        folder = self.folder.get()
-        if not folder:
-            messagebox.showinfo(APP_TITLE, "먼저 폴더를 선택해 주세요.")
+        if not self.folders:
+            messagebox.showinfo(APP_TITLE, "먼저 폴더를 추가해 주세요.")
             return
-        target = None
-        for j in self.jobs:
-            if os.path.isdir(j.out_dir):
-                target = j.out_dir
-                break
-        target = target or os.path.join(folder, core.OUTPUT_DIR_NAME)
-        if not os.path.isdir(target):
+        done = [d for d in dict.fromkeys(j.out_dir for j in self.jobs) if os.path.isdir(d)]
+        if not done:
             messagebox.showinfo(APP_TITLE, "아직 결과 폴더가 만들어지지 않았습니다. 먼저 [시작]을 눌러 주세요.")
-            return
-        os.startfile(target)
+        elif len(done) == 1:
+            os.startfile(done[0])
+        else:  # 결과 폴더가 여러 개면 어느 것을 열지 고르게 한다
+            items = [(d, lambda d=d: os.startfile(d)) for d in done[:20]]
+            if len(done) > 20:
+                items += [None, (f"그 밖에 {len(done) - 20}개는 원본 폴더 안에서 직접 열어 주세요", lambda: None)]
+            self.popup(self.btn_open, items)
+
+    def log_folder_summary(self):
+        """폴더가 여러 개일 때 폴더별 결과를 한 줄씩 남긴다"""
+        for n, name in enumerate(core.folder_names(self.folders)):
+            st = [self.statuses.get(i) for i, k in enumerate(self.job_folder) if k == n]
+            ok, skip, err = sum(x in ("ok", "copied") for x in st), st.count("skipped"), st.count("error")
+            left = len(st) - ok - skip - err
+            self.log(f"  · {name}: 성공 {ok} / 건너뜀 {skip} / 실패 {err}" + (f" / 못 한 것 {left}" if left else ""),
+                     "error" if err else None)
 
     def on_close(self):
         if self.is_running():

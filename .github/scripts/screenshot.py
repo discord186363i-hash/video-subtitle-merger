@@ -63,7 +63,7 @@ def shot(name):
 
 a.root.geometry("+20+10")
 settle(3)
-a.set_folder(vids)
+a.add_folders([vids])
 for theme in ("glow", "flow"):
     a.apply_theme(theme, animate=False)
     a.set_titlebar(app.THEMES[theme])

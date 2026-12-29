@@ -136,6 +136,26 @@ def test_batch(d):
     check("작업 중 찌꺼기 없음", not leftovers(r))
 
 
+def test_folders(d):
+    """여러 폴더: 겹치거나 같은 폴더를 넣어도 영상이 두 번 처리되지 않아야 한다"""
+    a, a2, b, c = (os.path.join(d, *p) for p in (("드라마",), ("드라마", "1화"), ("드라마2",), ("다른곳", "드라마")))
+    for p in (a, a2, b, c):
+        os.makedirs(p)
+        write(os.path.join(p, "영상.mp4"), "x")
+    f, r = core.add_folder([], a2)
+    f, r1 = core.add_folder(f, a2 + os.sep)
+    check("같은 폴더는 한 번만", (r, r1, f) == ("added", "already", [a2]), f)
+    f, r = core.add_folder(f, a)
+    check("상위 폴더를 넣으면 하위 폴더를 합침", (r, f) == ("merged", [a]), f)
+    check("하위 폴더는 이미 포함", core.add_folder(f, a2)[1] == "already")
+    f, r = core.add_folder(f, b)
+    check("이름이 비슷한 폴더(드라마/드라마2)는 따로", (r, f) == ("added", [a, b]), f)
+    check("폴더 이름 표시", core.folder_names([a, b]) == ["드라마", "드라마2"] and core.folder_names([a, c])[1] == "드라마 (다른곳)"
+          and core.folder_names([os.path.join("x", "p", "드"), os.path.join("y", "p", "드")])[0] == os.path.join("x", "p", "드"))
+    vids = [j.video for x in f for j in core.scan(x)]
+    check("영상이 겹치지 않음", len(vids) == 3 == len(set(vids)), vids)
+
+
 def test_hardsub(d):
     """하드서브 글자가 실제로 화면에 보이는지"""
     v = make(d + "/자막.mp4", "color=blue:size=640x360:rate=25", crf=20)

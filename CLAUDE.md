@@ -24,7 +24,7 @@
 을 일괄 처리하는 Windows용 데스크톱 프로그램입니다. 파이썬·FFmpeg를 몰라도 zip을 풀어 exe만 실행하면 쓸 수 있게 배포합니다.
 
 - 저장소: https://github.com/discord186363i-hash/video-subtitle-merger (Public)
-- 현재 버전: **v1.0.2** (`app.pyw`의 `APP_VERSION`)
+- 현재 버전: **v1.0.3** (`app.pyw`의 `APP_VERSION`)
 
 ## 파일 구조
 | 파일 | 역할 |
@@ -47,6 +47,7 @@
 ## 핵심 기능과 의도
 - **스캔**: `core.scan(folder)` — mp4/mkv/avi/mov/wmv/flv/webm 등. `압축완료` 폴더 안은 다시 찾지 않음(무한 재압축 방지).
   자막 우선순위 `.srt > .ass > .ssa > .smi > .sami`, `영상.ko.srt` 같은 언어 태그도 매칭.
+- **여러 폴더** (`App.add_folders`, `core.add_folder`): 폴더를 계속 추가해 한 번에 처리. 같거나 겹치는 폴더는 합쳐서 영상이 두 번 처리되지 않게 함. 작업을 다 마친 뒤 추가하면 새 목록으로 시작(`batch_done`).
 - **출력**: 원본 폴더 아래 `압축완료/`. 작업 중에는 `이름.작업중.mp4`로 쓰고 성공하면 바꿔 이름 붙임(실패 시 찌꺼기 삭제).
   압축 결과가 원본보다 크면(자막 없는 경우) 원본을 그대로 복사. 실패 이유는 `압축완료/작업기록.txt`에 쉬운 한국어로.
 - **압축 프리셋** (`core.PRESETS`): 고화질(CRF20/slow/192k) · **추천 균형(CRF23, 기본)** · 최대 줄이기(CRF28/96k/720p 축소). libx264 + aac.

@@ -168,6 +168,34 @@ def scan(folder):
     return jobs
 
 
+def _inside(path, parent):
+    """path가 parent와 같거나 그 안에 있는지 (대소문자·링크 차이 무시)"""
+    a, b = (os.path.normcase(os.path.realpath(p)) for p in (path, parent))
+    return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def add_folder(folders, new):
+    """작업할 폴더 목록에 하나를 더한다. 반환: (새 목록, 결과)
+    결과: "added" / "already"(이미 있거나 목록의 폴더 안에 있음) / "merged"(목록에 있던 하위 폴더를 합침)"""
+    if any(_inside(new, f) for f in folders):
+        return list(folders), "already"
+    rest = [f for f in folders if not _inside(f, new)]
+    return rest + [new], "added" if len(rest) == len(folders) else "merged"
+
+
+def folder_names(folders):
+    """화면에 보여 줄 폴더 이름. 이름이 같은 폴더가 있으면 '드라마 (상위 폴더)', 그래도 같으면 전체 경로를 쓴다."""
+    def base(p):
+        return os.path.basename(os.path.normpath(p)) or p
+
+    def pick(names, longer):
+        low = [n.lower() for n in names]
+        return [b if low.count(n.lower()) > 1 else n for n, b in zip(names, longer)]
+    short = [base(f) for f in folders]
+    parent = [f"{s} ({base(os.path.dirname(os.path.normpath(f)))})" for f, s in zip(folders, short)]
+    return pick(pick(short, parent), folders)
+
+
 # ---------------------------------------------------------------- 자막 처리
 def read_text_auto(path):
     """자막 글자 인코딩을 자동으로 알아내서 읽는다. (UTF-8 / CP949(EUC-KR) / UTF-16)"""
