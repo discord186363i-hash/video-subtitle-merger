@@ -7,6 +7,8 @@ import time
 import queue
 import threading
 import traceback
+import webbrowser
+import urllib.request
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,7 +35,9 @@ except Exception:
     ctypes = None
 
 APP_TITLE = "영상 자막 합병기"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
+RELEASES_URL = "https://github.com/discord186363i-hash/video-subtitle-merger/releases/latest"
+LATEST_API = "https://api.github.com/repos/discord186363i-hash/video-subtitle-merger/releases/latest"
 STATUS_TEXT = {"ok": "완료", "copied": "완료(원본 복사)", "skipped": "건너뜀",
                "error": "실패", "cancelled": "취소됨"}
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "영상자막합병기")
@@ -103,6 +107,28 @@ def save_settings(d):
         return False
 
 
+def parse_version(text):
+    """'v1.0.2' → (1, 0, 2). 버전 모양이 아니면 None"""
+    try:
+        parts = tuple(int(x) for x in str(text).strip().lstrip("vV").split("."))
+    except ValueError:
+        return None
+    return parts if len(parts) == 3 else None
+
+
+def find_new_version():
+    """깃허브에 더 새로운 버전이 있으면 그 이름('v1.0.3'), 없거나 확인할 수 없으면 None"""
+    try:
+        req = urllib.request.Request(LATEST_API, headers={"User-Agent": "VideoSubtitleMerger",
+                                                          "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            tag = json.loads(r.read(1_000_000).decode("utf-8")).get("tag_name")
+    except Exception:
+        return None  # 인터넷이 없어도 프로그램은 그대로 쓸 수 있어야 한다
+    new, cur = parse_version(tag), parse_version(APP_VERSION)
+    return tag if new and cur and new > cur else None
+
+
 def tk_family_for_file(root, path):
     """폰트 파일이 화면(Tk)에서 어떤 이름으로 보이는지 찾는다. 없으면 None"""
     try:
@@ -123,6 +149,7 @@ class App:
         self.scale = s = max(self.root.winfo_fpixels("1i") / 96.0, 1.0)  # 화면 배율 반영
         w = min(int(1120 * s), self.root.winfo_screenwidth() - 40)
         h = min(int(900 * s), self.root.winfo_screenheight() - 80)
+        self.win_size = (w, h)
         self.root.geometry(f"{w}x{h}")
         self.root.minsize(min(int(900 * s), w), min(int(640 * s), h))
         self.root.report_callback_exception = self.on_tk_error
@@ -138,6 +165,7 @@ class App:
         self.folder = tk.StringVar()
         self.preset = tk.StringVar(value=self.settings.get("preset") if self.settings.get("preset") in core.PRESETS else "balanced")
         self.codec = tk.StringVar(value=self.settings.get("codec") if self.settings.get("codec") in core.CODECS else core.DEFAULT_CODEC)
+        self.fast = tk.BooleanVar(value=bool(self.settings.get("fast", False)))
         self.sub_mode = tk.StringVar(value=self.settings.get("sub_mode") if self.settings.get("sub_mode") in core.SUB_MODES else "hard")
         self.skip_existing = tk.BooleanVar(value=bool(self.settings.get("skip_existing", True)))
         self.theme_var = tk.StringVar(value=self.theme_name)
@@ -164,12 +192,15 @@ class App:
         self.build_ui()
         self.init_sub_fonts()
         self.apply_theme(self.theme_name, animate=False)
+        self.fit_window()
+        self.root.bind("<Configure>", self.on_resize, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.poll_job = self.root.after(100, self.poll_queue)
         self.root.bind("<Destroy>", self.on_destroy, add="+")
         self.root.after(60, lambda: self.set_titlebar(THEMES[self.theme_name]))
         if self.ui_font_note:
             self.log(self.ui_font_note, "error")
+        threading.Thread(target=lambda: self.q.put(("newversion", {"tag": find_new_version()})), daemon=True).start()
         if not (self.ffmpeg and self.ffprobe):
             self.log("FFmpeg(영상 변환 도구)를 찾을 수 없습니다. 설치 후 다시 실행해 주세요.", "error")
             messagebox.showerror(APP_TITLE, "FFmpeg(영상 변환 도구)를 찾을 수 없습니다.\n\n"
@@ -225,11 +256,12 @@ class App:
         self.header_inner = hin
         self.title_lbl = tk.Label(hin, text="🎬 " + APP_TITLE, font=self.f_title, bd=0)
         self.title_lbl.pack(side="left")
-        self.subtitle_lbl = tk.Label(hin, text="  영상 + 자막 합치기 · 용량 줄이기", font=self.f_small, bd=0)
+        self.subtitle_lbl = tk.Label(hin, text="  영상 + 자막 합치기 · 원본은 그대로 보존", font=self.f_small, bd=0)
         self.subtitle_lbl.pack(side="left", pady=(8, 0))
         tsw = tk.Frame(hin, bd=0, highlightthickness=0)
         tsw.pack(side="right")
         self.theme_frame = tsw
+        self.btn_update = ttk.Button(tsw, text="", command=lambda: webbrowser.open(RELEASES_URL))  # 새 버전이 있을 때만 보임
         self.theme_caption = tk.Label(tsw, text="화면 테마 ", font=self.f_small, bd=0)
         self.theme_caption.pack(side="left")
         self.theme_buttons = {}
@@ -245,6 +277,7 @@ class App:
         # 1. 폴더 선택
         f1 = ttk.LabelFrame(self.root, text=" ① 영상이 들어 있는 폴더 ", style="Card.TLabelframe")
         f1.pack(side="top", fill="x", **pad)
+        self.f1, self.pad = f1, pad
         row = ttk.Frame(f1, style="Card.TFrame")
         row.pack(fill="x", padx=10, pady=(8, 6))
         self.folder_entry = ttk.Entry(row, textvariable=self.folder, state="readonly", font=self.f_base)
@@ -273,9 +306,11 @@ class App:
             self.tree.column(c, width=int(w * self.scale), stretch=st, anchor="w")
         sb = ttk.Scrollbar(f2, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", pady=10, padx=(0, 10))  # 창이 좁아도 스크롤 막대가 잘리지 않게 먼저 배치
         self.tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
-        sb.pack(side="left", fill="y", pady=10, padx=(0, 10))
-        self.count_label = ttk.Label(self.root, text="폴더를 선택하면 영상을 자동으로 찾아 보여줍니다.",
+        self.count_row = ttk.Frame(self.root)
+        self.btn_log = ttk.Button(self.count_row, text="📝 작업 기록 보기", command=self.toggle_log)
+        self.count_label = ttk.Label(self.count_row, text="폴더를 선택하면 영상을 자동으로 찾아 보여줍니다.",
                                      style="Sub.TLabel")
 
         # 3. 설정
@@ -284,26 +319,22 @@ class App:
         r1 = ttk.Frame(f3, style="Card.TFrame")
         r1.pack(fill="x", padx=10, pady=(8, 3))
         ttk.Label(r1, text="압축 강도", style="CardBold.TLabel", width=9).pack(side="left")
-        for key in ("high", "balanced", "small"):
+        for key in ("high", "balanced", "small", "copy"):
             label = core.PRESETS[key]["label"] + (" (추천)" if key == "balanced" else "")
             rb = ttk.Radiobutton(r1, text=label, value=key, variable=self.preset, style="Card.TRadiobutton",
-                                 command=self.save_now)
+                                 command=self.on_preset)
             rb.pack(side="left", padx=(4, 14))
             self.opt_widgets.append(rb)
-        # H.265 선택 (새 줄을 만들면 영상 목록이 좁아져서 압축 강도 줄 끝에 둔다)
-        cb = ttk.Checkbutton(r1, text="H.265로 용량 더 줄이기 (변환이 느림)", variable=self.codec,
-                             onvalue="h265", offvalue=core.DEFAULT_CODEC, style="Card.TCheckbutton",
-                             command=self.on_codec)
-        cb.pack(side="left", padx=(16, 0))
-        self.opt_widgets.append(cb)
         r2 = ttk.Frame(f3, style="Card.TFrame")
         r2.pack(fill="x", padx=10, pady=3)
         ttk.Label(r2, text="자막 방식", style="CardBold.TLabel", width=9).pack(side="left")
+        self.sub_radios = []
         for key in ("hard", "soft"):
             label = core.SUB_MODES[key] + (" (추천)" if key == "hard" else "")
             rb = ttk.Radiobutton(r2, text=label, value=key, variable=self.sub_mode, style="Card.TRadiobutton",
                                  command=self.on_sub_mode)
             rb.pack(side="left", padx=(4, 14))
+            self.sub_radios.append(rb)
             self.opt_widgets.append(rb)
         r4 = ttk.Frame(f3, style="Card.TFrame")
         r4.pack(fill="x", padx=10, pady=3)
@@ -317,32 +348,38 @@ class App:
         self.btn_font_dir = ttk.Button(r4, text="fonts 폴더 열기", command=self.open_fonts_dir)
         self.btn_font_dir.pack(side="left")
         self.opt_widgets += [self.font_combo, self.btn_font_file]
-        r5 = ttk.Frame(f3, style="Card.TFrame")
+        r5 = self.font_row = ttk.Frame(f3, style="Card.TFrame")
         r5.pack(fill="x", padx=10, pady=(0, 3))
         ttk.Label(r5, text="", style="Card.TLabel", width=9).pack(side="left")
         self.font_preview = ttk.Label(r5, text="", style="Card.TLabel")
         self.font_preview.pack(side="left", padx=(4, 12))
         self.font_status = ttk.Label(r5, text="", style="CardSub.TLabel")
         self.font_status.pack(side="left")
-        r3 = ttk.Frame(f3, style="Card.TFrame")
+        r3 = self.extra_row = ttk.Frame(f3, style="Card.TFrame")
         r3.pack(fill="x", padx=10, pady=(3, 10))
-        cb = ttk.Checkbutton(r3, text="이미 '압축완료' 폴더에 결과물이 있는 영상은 건너뛰기",
-                             variable=self.skip_existing, style="Card.TCheckbutton", command=self.save_now)
-        cb.pack(side="left")
-        self.opt_widgets.append(cb)
-        ttk.Label(r3, text="   ※ 원본 파일은 절대 수정·삭제하지 않습니다.", style="CardSub.TLabel").pack(side="left")
+        ttk.Label(r3, text="추가 옵션", style="CardBold.TLabel", width=9).pack(side="left")
+        self.cb_fast = ttk.Checkbutton(r3, text="빠른 변환 (파일이 조금 커짐)", variable=self.fast,
+                                       style="Card.TCheckbutton", command=self.save_now)
+        self.cb_codec = ttk.Checkbutton(r3, text="H.265로 용량 더 줄이기 (느림)", variable=self.codec,
+                                        onvalue="h265", offvalue=core.DEFAULT_CODEC, style="Card.TCheckbutton",
+                                        command=self.on_codec)
+        self.cb_skip = ttk.Checkbutton(r3, text="이미 만든 결과물은 건너뛰기", variable=self.skip_existing,
+                                       style="Card.TCheckbutton", command=self.save_now)
+        for cb in (self.cb_fast, self.cb_codec, self.cb_skip):
+            cb.pack(side="left", padx=(4, 14))
+            self.opt_widgets.append(cb)
 
         # 4. 실행 / 진행률
         f4 = ttk.LabelFrame(self.root, text=" ④ 실행 ", style="Card.TLabelframe")
-        btns = ttk.Frame(f4, style="Card.TFrame")
+        btns = self.btn_box = ttk.Frame(f4, style="Card.TFrame")
         btns.pack(side="left", fill="y", padx=10, pady=10)
         self.btn_start = ttk.Button(btns, text="▶  시작", style="Accent.TButton", command=self.start)
-        self.btn_start.pack(fill="x")
+        self.btn_start.grid(row=0, column=0, sticky="ew")
         self.btn_cancel = ttk.Button(btns, text="■  취소", style="Big.TButton", command=self.cancel,
                                      state="disabled")
-        self.btn_cancel.pack(fill="x", pady=(6, 6))
+        self.btn_cancel.grid(row=1, column=0, sticky="ew", pady=(6, 6))
         self.btn_open = ttk.Button(btns, text="📂 결과 폴더 열기", command=self.open_result)
-        self.btn_open.pack(fill="x")
+        self.btn_open.grid(row=2, column=0, sticky="ew")
         pf = ttk.Frame(f4, style="Card.TFrame")
         pf.pack(side="left", fill="both", expand=True, padx=(8, 12), pady=10)
         l1 = ttk.Frame(pf, style="Card.TFrame")
@@ -361,11 +398,11 @@ class App:
         self.time_left.pack(side="left", padx=(22, 0))
         self.time_done = ttk.Label(tl, text="🏁 완료 예정 -", style="TimeAccent.TLabel")
         self.time_done.pack(side="left", padx=(22, 0))
-        sep = ttk.Separator(pf)
+        sep = self.progress_sep = ttk.Separator(pf)
         sep.pack(fill="x", pady=(8, 6))
         self.current_label = ttk.Label(pf, text="현재 작업: -", style="Card.TLabel")
         self.current_label.pack(anchor="w")
-        fl = ttk.Frame(pf, style="Card.TFrame")
+        fl = self.file_row = ttk.Frame(pf, style="Card.TFrame")
         fl.pack(fill="x", pady=(3, 0))
         self.file_progress = ttk.Progressbar(fl, maximum=100, style="File.Horizontal.TProgressbar")
         self.file_progress.pack(side="left", fill="x", expand=True)
@@ -381,12 +418,68 @@ class App:
         self.logbox.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         lsb.pack(side="left", fill="y", pady=10, padx=(0, 10))
 
-        # 아래쪽 칸부터 자리를 잡고, 남는 공간을 영상 목록이 차지 (창이 작아도 버튼/기록이 잘리지 않음)
-        f5.pack(side="bottom", fill="x", **pad)
-        f4.pack(side="bottom", fill="x", **pad)
-        f3.pack(side="bottom", fill="x", **pad)
-        self.count_label.pack(side="bottom", anchor="w", padx=16)
-        f2.pack(side="top", fill="both", expand=True, **pad)
+        self.f2, self.f3, self.f4, self.f5 = f2, f3, f4, f5
+        self.count_label.pack(side="left")
+        self.compact = False      # 작은 화면용 배치인지
+        self.log_shown = False    # 작은 화면에서 목록 대신 작업 기록을 보고 있는지
+        self.full_height = None
+        self.place_panels()
+
+    def place_panels(self):
+        """아래쪽 칸부터 자리를 잡고, 남는 공간을 영상 목록이 차지 (창이 작아도 버튼이 잘리지 않음)"""
+        for w in (self.f2, self.f3, self.f4, self.f5, self.count_row):
+            w.pack_forget()
+        if not self.compact:
+            self.f5.pack(side="bottom", fill="x", **self.pad)
+        self.f4.pack(side="bottom", fill="x", **self.pad)
+        self.f3.pack(side="bottom", fill="x", **self.pad)
+        self.count_row.pack(side="bottom", fill="x", padx=16)
+        # 작은 화면에서는 목록과 작업 기록이 같은 자리를 번갈아 쓴다
+        main = self.f5 if self.compact and self.log_shown else self.f2
+        main.pack(side="top", fill="both", expand=True, **self.pad)
+
+    def set_compact(self, compact):
+        """창이 낮으면 꼭 필요하지 않은 부분을 접어서 영상 목록이 보이게 한다."""
+        self.compact, self.log_shown = compact, False
+        if compact:
+            for w in (self.drop, self.font_row, self.progress_sep, self.file_row):
+                w.pack_forget()
+            self.btn_cancel.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=0)
+            self.btn_open.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            self.btn_log.configure(text="📝 작업 기록 보기")
+            self.btn_log.pack(side="right")
+        else:
+            self.drop.pack(fill="x", padx=10, pady=(0, 10))
+            self.font_row.pack(fill="x", padx=10, pady=(0, 3), before=self.extra_row)
+            self.progress_sep.pack(fill="x", pady=(8, 6), before=self.current_label)
+            self.file_row.pack(fill="x", pady=(3, 0))
+            self.btn_cancel.grid(row=1, column=0, sticky="ew", padx=0, pady=(6, 6))
+            self.btn_open.grid(row=2, column=0, columnspan=1, sticky="ew", pady=0)
+            self.btn_log.pack_forget()
+        self.place_panels()
+
+    def toggle_log(self):
+        self.log_shown = not self.log_shown
+        self.btn_log.configure(text="🎞 영상 목록 보기" if self.log_shown else "📝 작업 기록 보기")
+        self.place_panels()
+        self.logbox.see("end")
+
+    def fit_window(self):
+        """다 펼쳤을 때 필요한 높이를 재서, 화면이 허락하면 처음부터 그 높이로 연다."""
+        self.root.update_idletasks()
+        parts = (self.header, self.glow_bar, self.f1, self.f3, self.f4, self.f5, self.count_row)
+        lst = self.f2.winfo_reqheight() - self.tree.winfo_reqheight() + 3 * self.row_h  # 제목 줄 + 영상 2줄
+        self.full_height = sum(w.winfo_reqheight() for w in parts) + lst + 5 * 2 * self.pad["pady"]
+        w, h = self.win_size
+        h = min(max(h, self.full_height + self.row_h), self.root.winfo_screenheight() - 80)
+        self.root.geometry(f"{w}x{h}")
+        self.set_compact(h < self.full_height)
+
+    def on_resize(self, event):
+        if event.widget is self.root and self.full_height:
+            compact = event.height < self.full_height
+            if compact != self.compact:
+                self.set_compact(compact)
 
     # ------------------------------------------------------------ 테마
     def style_all(self, P):
@@ -730,9 +823,20 @@ class App:
             self.font_status.configure(text=f"⚠ FFmpeg가 이 폰트를 쓰지 못하고 '{r.get('used')}'로 대체합니다")
             self.log(f"자막 폰트 경고: 지정한 폰트 대신 '{r.get('used')}'가 사용됩니다.", "error")
 
+    def on_preset(self):
+        if self.preset.get() == "copy":
+            self.log("'압축 안 함'은 화질·소리를 그대로 두고 자막만 넣습니다. 몇 초면 끝나지만 용량은 줄지 않고, "
+                     "자막은 켜고 끌 수 있는 방식(.mkv)으로 들어갑니다.")
+        for iid in self.tree.get_children():
+            self.tree.set(iid, "kind", self.jobs[int(iid)].label_for(self.preset.get()))
+        self.on_sub_mode()
+
     def on_sub_mode(self, save=True):
-        hard = self.sub_mode.get() == "hard"
+        copy = self.preset.get() == "copy"  # 자막만 넣을 때는 소프트서브만 가능
+        hard = self.sub_mode.get() == "hard" and not copy
         if not self.is_running():
+            for w in self.sub_radios + [self.cb_fast, self.cb_codec]:
+                w.configure(state="disabled" if copy else "normal")
             st = "readonly" if hard else "disabled"
             self.font_combo.configure(state=st)
             self.btn_font_file.configure(state="normal" if hard else "disabled")
@@ -755,7 +859,7 @@ class App:
 
     def save_now(self):
         self.settings.update({"theme": self.theme_name, "sub_font": self.sub_font_path,
-                              "preset": self.preset.get(), "codec": self.codec.get(),
+                              "preset": self.preset.get(), "codec": self.codec.get(), "fast": bool(self.fast.get()),
                               "sub_mode": self.sub_mode.get(),
                               "skip_existing": bool(self.skip_existing.get())})
         save_settings(self.settings)
@@ -814,11 +918,11 @@ class App:
         for i, j in enumerate(self.jobs):
             rel = os.path.relpath(j.video, folder)
             sub = os.path.basename(j.subtitle) if j.subtitle else "-"
-            self.tree.insert("", "end", iid=str(i), values=(j.kind_label, rel, sub, "대기"),
+            self.tree.insert("", "end", iid=str(i), values=(j.label_for(self.preset.get()), rel, sub, "대기"),
                              tags=("sub" if j.subtitle else "single",))
         n_sub = sum(1 for j in self.jobs if j.subtitle)
         self.count_label.config(text=f"영상 {len(self.jobs)}개를 찾았습니다  "
-                                     f"(자막 합병+압축 {n_sub}개 / 압축만 {len(self.jobs) - n_sub}개)"
+                                     f"(짝 자막 있음 {n_sub}개 / 없음 {len(self.jobs) - n_sub}개)"
                                      if self.jobs else "이 폴더에서 영상 파일을 찾지 못했습니다.")
         self.log(f"폴더 탐색: {folder} → 영상 {len(self.jobs)}개")
         self.reset_progress_view()
@@ -856,7 +960,9 @@ class App:
         if not self.jobs:
             messagebox.showinfo(APP_TITLE, "먼저 영상이 들어 있는 폴더를 선택해 주세요.")
             return
-        p, m, c = self.preset.get(), self.sub_mode.get(), self.codec.get()
+        p, m, c, fast = self.preset.get(), self.sub_mode.get(), self.codec.get(), bool(self.fast.get())
+        if p == "copy":
+            m = "soft"
         sub_font = self.sub_font_path if (m == "hard" and self.sub_font_path) else None
         if sub_font and not os.path.isfile(sub_font):
             messagebox.showwarning(APP_TITLE, "선택한 자막 폰트 파일을 찾을 수 없습니다. 자막 폰트를 다시 골라 주세요.")
@@ -872,8 +978,8 @@ class App:
         self.file_start = None
         self.cur_index = None
         fnt = (" / 자막 폰트: " + core.font_label(sub_font)) if sub_font else ""
-        self.log(f"작업 시작: {len(self.jobs)}개 / {core.PRESETS[p]['label']} / {core.CODECS[c]['label']} / "
-                 f"{core.SUB_MODES[m]}{fnt}")
+        how = "" if p == "copy" else f" / {core.CODECS[c]['label']}" + (" / 빠른 변환" if fast else "")
+        self.log(f"작업 시작: {len(self.jobs)}개 / {core.PRESETS[p]['label']}{how} / {core.SUB_MODES[m]}{fnt}")
         jobs = list(self.jobs)
         skip = self.skip_existing.get()
 
@@ -882,7 +988,7 @@ class App:
 
         def work():
             try:
-                core.run_batch(jobs, p, m, self.cancel_event, cb, skip, sub_font=sub_font, codec=c)
+                core.run_batch(jobs, p, m, self.cancel_event, cb, skip, sub_font=sub_font, codec=c, fast=fast)
             except Exception:
                 self.q.put(("crash", {"text": traceback.format_exc()}))
                 self.q.put(("finished", {"summary": None}))
@@ -986,7 +1092,8 @@ class App:
         elif event == "advance":
             i, ov = d["index"], d["overall"]
             if self.estimator:
-                if self.statuses.get(i) in ("skipped", "error"):
+                st = self.statuses.get(i)
+                if st in ("skipped", "error") or (st == "copied" and self.cur_fraction < 0.5):  # 미리 검사로 바로 복사
                     self.estimator.mark_skip(ov)  # 건너뛴 파일은 '작업 속도' 계산에서 제외
                 else:
                     self.estimator.update(ov)
@@ -994,6 +1101,13 @@ class App:
             self.overall_label.config(text=f"전체 진행률 {ov * 100:.0f}%")
             left = d.get("remaining_files", 0)
             self.queue_label.config(text=f"남은 영상 {left}개 / 전체 {total}개")
+        elif event == "newversion":
+            self.new_version = d["tag"]
+            if d["tag"]:
+                self.subtitle_lbl.pack_forget()  # 좁은 창에서 단추 자리를 내준다
+                self.btn_update.configure(text=f"🎁 새 버전 {d['tag']} 받기")
+                self.btn_update.pack(side="left", padx=(0, 14), before=self.theme_caption)
+                self.log(f"새 버전 {d['tag']}이 나왔습니다. 오른쪽 위 단추를 누르면 다운로드 페이지가 열립니다.", "ok")
         elif event == "fontcheck":
             self.show_font_check(d["path"], d["result"])
         elif event == "crash":

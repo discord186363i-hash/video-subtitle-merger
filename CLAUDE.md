@@ -24,7 +24,7 @@
 을 일괄 처리하는 Windows용 데스크톱 프로그램입니다. 파이썬·FFmpeg를 몰라도 zip을 풀어 exe만 실행하면 쓸 수 있게 배포합니다.
 
 - 저장소: https://github.com/discord186363i-hash/video-subtitle-merger (Public)
-- 현재 버전: **v1.0.1** (`app.pyw`의 `APP_VERSION`)
+- 현재 버전: **v1.0.2** (`app.pyw`의 `APP_VERSION`)
 
 ## 파일 구조
 | 파일 | 역할 |
@@ -34,7 +34,8 @@
 | `fonts/` | 기본 폰트 `Hakgyoansim Geurimilgi OTF R.otf` + `OFL.txt` (사용자가 .otf/.ttf를 넣으면 자막 폰트 목록에 나타남) |
 | `icon.ico` | 프로그램 아이콘 |
 | `build.ps1` | 배포용 zip 빌드 스크립트 (PyInstaller) |
-| `.github/` | 자동 빌드 설정과 점검 스크립트 |
+| `.github/` | 자동 빌드 설정, 점검·화면 사진 스크립트 |
+| `tests/test_core.py` | 엔진 자동 시험 (`python tests/test_core.py`, 1분 안팎). 기능을 고치면 시험도 추가 |
 | `사용방법.txt` | 배포판에 들어가는 사용자 설명서 |
 | `README.md` | 깃허브 첫 화면 (한국어, 다운로드 방법 그림 설명) |
 | `docs/*.png` | README용 화면 사진 (후광/흐름) |
@@ -50,6 +51,13 @@
   압축 결과가 원본보다 크면(자막 없는 경우) 원본을 그대로 복사. 실패 이유는 `압축완료/작업기록.txt`에 쉬운 한국어로.
 - **압축 프리셋** (`core.PRESETS`): 고화질(CRF20/slow/192k) · **추천 균형(CRF23, 기본)** · 최대 줄이기(CRF28/96k/720p 축소). libx264 + aac.
 - **영상 형식** (`core.CODECS`): H.264(기본) / H.265(화면의 "H.265로 용량 더 줄이기" 체크박스). H.265는 프리셋마다 별도 CRF(21/24/28)를 쓰고, mp4에는 `hvc1` 태그를 붙임(애플 기기 재생용).
+  `copy`는 압축 안 함(자막만 넣기, 항상 소프트서브). 5.1/7.1채널 소리는 `SURROUND_ABR`로 용량을 더 줌.
+- **빠른 변환** (`core.FAST`): veryfast 프리셋 + 화질이 비슷해지는 별도 CRF. 기본은 꺼짐.
+- **미리 검사** (`core.compress_ratio`): 자막 없는 180초 이상 영상은 최대 4곳×5초를 실제 설정으로 압축해 보고, 원본의 1.15배 이상이면 바로 원본 복사.
+- **용량 상한**: 자막이 있는 영상은 원본 영상 비트레이트를 `-maxrate`로 걸어 크게 불어나지 않게 함.
+- **HDR** (`core.hdr_filter`): PQ/HLG 영상은 자막을 새기기 전에 일반 색(bt709)으로 변환. **절전 방지** (`core.keep_awake`).
+- **작은 화면 배치** (`App.set_compact`): 창 높이가 `full_height`보다 낮으면 일부를 접고, 목록과 작업 기록이 같은 자리를 번갈아 씀.
+- **새 버전 알림** (`find_new_version`): 켤 때 GitHub API에서 최신 태그만 확인. 실패하면 조용히 넘어감.
 - **자막 방식**: 하드서브(기본, mp4) / 소프트서브(mkv에 한국어 자막 트랙).
 - **영상에 내장된 자막** (`core.plan_embedded`): 짝 자막이 없거나 소프트서브면 유지(보통 mkv, 내장 자막이 모두 mov_text면 mp4), 하드서브면 넣지 않고 작업 기록에 안내. 챕터는 항상 유지.
 - **자막 인코딩**: UTF-8 / UTF-8 BOM / UTF-16 / CP949 자동 판별, SMI→SRT 자동 변환.
@@ -58,7 +66,7 @@
 - **하드서브 커스텀 폰트**: `fonts/` 목록 또는 [폰트 파일 선택]. 미설치 폰트도 FFmpeg `fontsdir`로 사용.
   선택 즉시 `check_sub_font`가 FFmpeg로 1프레임 시험해서 실제 사용된 폰트를 확인(Arial 대체 여부 검사).
 - **시간 표시**: 경과 / `약 MM:SS 남음` / `오후 2:15 완료 예정` / 현재 파일 진행률 / 남은 파일 수. 초반엔 "계산 중…".
-- **설정 저장**: `%APPDATA%\영상자막합병기\settings.json` (theme, sub_font, preset, codec, sub_mode, skip_existing). 오류 기록도 같은 폴더 `오류기록.txt`.
+- **설정 저장**: `%APPDATA%\영상자막합병기\settings.json` (theme, sub_font, preset, codec, fast, sub_mode, skip_existing). 오류 기록도 같은 폴더 `오류기록.txt`.
 
 ## 개발 환경 (포맷 후 다시 준비하기)
 ```powershell

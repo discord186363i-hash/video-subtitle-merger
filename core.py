@@ -38,7 +38,11 @@ PRESETS = {
     "high":     {"label": "고화질 압축",      "crf": 20, "preset": "slow",   "abr": "192k", "max_h": None},
     "balanced": {"label": "추천 균형 압축",   "crf": 23, "preset": "medium", "abr": "128k", "max_h": None},
     "small":    {"label": "최대 용량 줄이기", "crf": 28, "preset": "medium", "abr": "96k",  "max_h": 720},
+    # 다시 압축하지 않고 자막만 소프트서브로 넣기 (화질·소리 그대로, 몇 초면 끝남)
+    "copy":     {"label": "압축 안 함 (자막만 넣기)"},
 }
+# 입체 음향(5.1/7.1채널)은 스피커 수가 많아 소리 용량을 더 줘야 음질이 유지된다
+SURROUND_ABR = {"high": ("448k", "576k"), "balanced": ("384k", "448k"), "small": ("256k", "320k")}
 # 영상 형식(코덱). H.265는 같은 화질에서 용량이 더 작지만 느리고, 오래된 기기에서 재생이 안 될 수 있다.
 # crf 숫자는 형식마다 뜻이 달라서, H.265는 H.264 프리셋과 화질이 비슷해지는 값을 따로 둔다.
 CODECS = {
@@ -46,6 +50,15 @@ CODECS = {
     "h265": {"label": "H.265", "crf": {"high": 21, "balanced": 24, "small": 28}, "preset": "medium"},
 }
 DEFAULT_CODEC = "h264"
+# 빠른 변환: 속도가 빠른 대신 파일이 조금 커지는 설정. 화질 점수(SSIM)가 원래 프리셋과 비슷해지는 crf를 쓴다.
+FAST = {"h264": {"preset": "veryfast", "crf": {"high": 19, "balanced": 21, "small": 26}},
+        "h265": {"preset": "veryfast", "crf": {"high": 20, "balanced": 23, "small": 27}}}
+# 미리 검사: 자막 없는 긴 영상은 몇 군데만 먼저 압축해 보고, 줄지 않을 영상이면 바로 원본을 복사한다
+PRECHECK_MIN_SEC = 180    # 이보다 짧은 영상은 그냥 변환
+PRECHECK_SEC = 5          # 한 군데 길이
+PRECHECK_POINTS = (0.3, 0.7, 0.1, 0.9)
+PRECHECK_SKIP = 1.15      # 표본이 원본보다 이만큼 이상 크면 '줄지 않는 영상'
+PRECHECK_GOOD = 0.7       # 앞의 두 군데가 이보다 작으면 검사를 일찍 끝내고 변환
 SUB_MODES = {"hard": "하드서브 (화면에 자막을 새김)", "soft": "소프트서브 (자막 켜기/끄기 가능)"}
 
 
@@ -96,6 +109,12 @@ class Job:
     @property
     def kind_label(self):
         return "자막 합병+압축" if self.subtitle else "압축만"
+
+    def label_for(self, preset_key):
+        """고른 압축 강도에 맞는 작업 종류 이름"""
+        if preset_key == "copy":
+            return "자막만 넣기" if self.subtitle else "할 일 없음"
+        return self.kind_label
 
 
 def _match_subtitle(stem, subs):
@@ -542,21 +561,60 @@ def translate_error(text):
     return "영상 변환 중 알 수 없는 문제가 생겼습니다."
 
 
+def source_video_bitrate(info):
+    """원본 영상(소리 제외)의 초당 용량(bit/s). 모르면 0"""
+    v = info["video"][0]
+    fmt = info["raw"].get("format", {})
+
+    def num(x):
+        try:
+            return max(int(float(x)), 0)
+        except (TypeError, ValueError):
+            return 0
+    br = num(v.get("bit_rate")) or num(v.get("tags", {}).get("BPS"))
+    if not br and info["duration"] > 0:
+        total = num(fmt.get("size")) * 8 / info["duration"]
+        br = int(total - sum(num(a.get("bit_rate")) or num(a.get("tags", {}).get("BPS")) for a in info["audio"]))
+    return max(br, 0)
+
+
+def hdr_filter(info):
+    """HDR 영상이면 일반 색(SDR)으로 바꾸는 필터, 아니면 None.
+    HDR 색 그대로 8비트로 압축하면 색이 이상해지고, 새긴 자막이 눈부시게 밝아진다."""
+    v = info["video"][0]
+    t = v.get("color_transfer")
+    if t not in ("smpte2084", "arib-std-b67"):
+        return None
+    rng = "pc" if v.get("color_range") == "pc" else "tv"
+    # 색 정보가 일부 빠진 영상도 있어서 먼저 채워 넣는다 (없으면 zscale이 실패함)
+    return (f"setparams=color_primaries=bt2020:color_trc={t}:colorspace=bt2020nc:range={rng},"
+            "zscale=t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=limited,format=yuv420p")
+
+
 def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
-                  font_family=None, loglevel="error", codec=DEFAULT_CODEC, embedded=None):
+                  font_family=None, loglevel="error", codec=DEFAULT_CODEC, embedded=None,
+                  fast=False, segment=None):
+    """segment=(시작 초, 길이 초)를 주면 그 부분만 변환한다(미리 검사용)."""
     p = PRESETS[preset_key]
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", loglevel, "-i", job.video]
+    copy = preset_key == "copy"
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", loglevel]
+    if copy:
+        cmd += ["-fflags", "+genpts"]  # 시간 정보가 빠진 옛날 avi 대비
+    if segment:
+        cmd += ["-ss", f"{segment[0]:.3f}", "-t", f"{segment[1]:.3f}"]
+    cmd += ["-i", job.video]
     soft = bool(sub_name) and sub_mode == "soft"
     is_mp4 = out_tmp.lower().endswith(".mp4")
     emb = embedded or {"subs": [], "fonts": []}
     if soft:
         cmd += ["-i", sub_name]
-    vf = []
+    vf = [] if copy or not hdr_filter(info) else [hdr_filter(info)]  # 자막보다 먼저 색을 바꿔야 자막 밝기가 정상
     if sub_name and sub_mode == "hard":
         # 사용자가 폰트를 지정하면 모든 자막(SRT/SMI/ASS)에 적용, 아니면 SRT만 맑은 고딕(기존 동작)
         fam = font_family or (FALLBACK_SUB_FAMILY if sub_fmt == "srt" else None)
         vf.append(hardsub_filter(sub_name, fam, fonts_ok))
-    if p["max_h"]:
+    if p.get("max_h"):
         vf.append(f"scale=-2:'trunc(min({p['max_h']},ih)/2)*2'")
     else:
         vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
@@ -571,17 +629,31 @@ def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fo
         cmd += ["-map", f"0:{idx}"]
     for idx in emb["fonts"]:
         cmd += ["-map", f"0:{idx}"]
-    cmd += ["-vf", ",".join(vf)]
-    if codec == "h265":
-        c = CODECS["h265"]
-        cmd += ["-c:v", "libx265", "-preset", c["preset"], "-crf", str(c["crf"][preset_key]),
-                "-x265-params", "log-level=error"]
-        if is_mp4:
-            cmd += ["-tag:v", "hvc1"]  # 아이폰·맥에서도 mp4가 재생되도록
+    if copy:
+        cmd += ["-c:v", "copy", "-c:a", "copy"]
     else:
-        cmd += ["-c:v", "libx264", "-preset", p["preset"], "-crf", str(p["crf"])]
-    if info["audio"]:
-        cmd += ["-c:a", "aac", "-b:a", p["abr"]]
+        cmd += ["-vf", ",".join(vf)]
+        speed, crf = p["preset"], p["crf"]
+        if codec == "h265":
+            speed, crf = CODECS["h265"]["preset"], CODECS["h265"]["crf"][preset_key]
+        if fast:
+            speed, crf = FAST[codec]["preset"], FAST[codec]["crf"][preset_key]
+        cmd += ["-c:v", "libx265" if codec == "h265" else "libx264", "-preset", speed, "-crf", str(crf)]
+        if codec == "h265":
+            cmd += ["-x265-params", "log-level=error"]
+            if is_mp4:
+                cmd += ["-tag:v", "hvc1"]  # 아이폰·맥에서도 mp4가 재생되도록
+        limit = source_video_bitrate(info) if sub_name else 0
+        if limit:
+            # 이미 작게 압축된 영상에 자막을 넣을 때 원본보다 크게 불어나지 않도록 상한을 둔다
+            if codec == "h264" and info["video"][0].get("codec_name") in ("hevc", "av1", "vp9"):
+                limit = int(limit * 1.6)  # 원본이 더 효율 좋은 형식이면 같은 용량으로는 화질이 많이 떨어짐
+            limit = max(limit, 100_000)
+            cmd += ["-maxrate", str(limit), "-bufsize", str(limit * 4)]
+        for i, a in enumerate(info["audio"]):
+            ch = int(a.get("channels") or 2)
+            cmd += [f"-c:a:{i}", "aac",
+                    f"-b:a:{i}", p["abr"] if ch <= 2 else SURROUND_ABR[preset_key][0 if ch <= 6 else 1]]
     if soft:
         cmd += ["-c:s:0", "ass" if sub_fmt == "ass" else "srt",
                 "-metadata:s:s:0", "language=kor", "-metadata:s:s:0", "title=한국어",
@@ -606,13 +678,14 @@ def _run_ffmpeg(cmd, cwd, duration, cancel_event, on_progress):
 
         def watcher():
             while proc.poll() is None:
-                if cancel_event is not None and cancel_event.wait(0.2):
+                if cancel_event.wait(0.2):
                     try:
                         proc.kill()
                     except OSError:
                         pass
                     return
-        threading.Thread(target=watcher, daemon=True).start()
+        if cancel_event is not None:
+            threading.Thread(target=watcher, daemon=True).start()
         for raw in proc.stdout:
             line = raw.decode("ascii", "ignore").strip()
             if line.startswith("out_time_us=") and duration > 0:
@@ -643,11 +716,79 @@ def existing_output(job):
     return None
 
 
+def _source_bytes(ffprobe, path, info, start, sec):
+    """원본에서 그 구간이 차지하는 영상 용량(바이트). 모르면 0"""
+    try:
+        t0 = float(info["raw"].get("format", {}).get("start_time") or 0)
+    except ValueError:
+        t0 = 0.0
+    a, b = t0 + start, t0 + start + sec
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-select_streams", str(info["video"][0]["index"]),
+                            "-read_intervals", f"{a:.3f}%{b + 1:.3f}", "-show_entries", "packet=pts_time,size",
+                            "-of", "csv=p=0", path], capture_output=True, creationflags=NO_WINDOW, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 0
+    total = 0
+    for line in r.stdout.decode("ascii", "ignore").splitlines():
+        try:
+            t, size = line.split(",")[:2]
+            if a <= float(t) < b:
+                total += int(size)
+        except ValueError:
+            pass
+    return total
+
+
+def compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir, cancel_event):
+    """몇 군데만 실제 설정으로 압축해 보고 (압축 결과 / 원본) 용량 비율을 돌려준다. 알 수 없으면 None"""
+    video_only = dict(info, audio=[])
+    sample = os.path.join(workdir, "sample.mkv")
+    src = out = 0
+    for n, pos in enumerate(PRECHECK_POINTS):
+        start = info["duration"] * pos
+        cmd = build_command(ffmpeg, job, video_only, preset_key, "hard", None, None, False, sample,
+                            codec=codec, fast=fast, segment=(start, PRECHECK_SEC))
+        rc, _err = _run_ffmpeg(cmd, workdir, 0, cancel_event, lambda f: None)
+        if rc != 0 or (cancel_event is not None and cancel_event.is_set()):
+            return None
+        part = _source_bytes(ffprobe, job.video, info, start, PRECHECK_SEC)
+        if not part:
+            return None
+        src += part
+        out += os.path.getsize(sample)
+        if n == 1 and out / src < PRECHECK_GOOD:
+            break
+    return out / src
+
+
+class keep_awake:
+    """변환하는 동안 윈도우가 절전으로 들어가 작업이 멈추지 않게 한다. (화면이 꺼지는 것은 막지 않음)
+    같은 스레드에서 시작하고 끝내야 하므로 with 문으로 쓴다."""
+    def _set(self, flags):
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            return bool(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))
+        except Exception:
+            return False
+
+    def __enter__(self):
+        self.ok = self._set(0x80000000 | 0x00000001)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        return self
+
+    def __exit__(self, *exc):
+        self._set(0x80000000)
+        return False
+
+
 def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                 on_progress=lambda f: None, skip_existing=True, tools=None, sub_font=None,
-                ffmpeg_log=None, codec=DEFAULT_CODEC):
+                ffmpeg_log=None, codec=DEFAULT_CODEC, fast=False):
     """영상 1개 처리. 반환: (상태, 메시지, 결과경로). 상태: ok / copied / skipped
-    codec: 영상 형식. "h264"(기본) / "h265"
+    preset_key가 "copy"면 다시 압축하지 않고 자막만 넣는다(항상 소프트서브).
+    codec: 영상 형식. "h264"(기본) / "h265"      fast: 빠른 변환
     sub_font: 하드서브 자막 폰트 파일 경로(.otf/.ttf). None이면 맑은 고딕.
     ffmpeg_log: 리스트를 주면 FFmpeg 상세 로그(폰트 선택 정보 포함)를 담아 준다(검증용)."""
     ffmpeg, ffprobe = tools or (find_tool("ffmpeg"), find_tool("ffprobe"))
@@ -663,6 +804,11 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
     info = probe(ffprobe, job.video)
     if not info["video"]:
         raise UserError("영상 화면(비디오 트랙)이 없는 파일입니다.")
+    copy = preset_key == "copy"
+    if copy:
+        sub_mode = "soft"
+        if not job.subtitle:
+            return "skipped", "짝이 되는 자막이 없어 넣을 것이 없음 (압축 안 함을 고른 상태)", None
     try:
         os.makedirs(job.out_dir, exist_ok=True)
     except OSError as e:
@@ -687,16 +833,35 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                     _install_sub_font(sub_font, workdir)
                     fonts_ok = True
                     notes.append(f"자막 폰트 {family}")
-        def convert(embedded):
-            cmd = build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
+        def copy_original():
+            path = os.path.join(job.out_dir, job.out_base + os.path.splitext(job.video)[1].lower())
+            shutil.copy2(job.video, path)
+            return path
+
+        if not job.subtitle and info["duration"] >= PRECHECK_MIN_SEC:
+            ratio = compress_ratio(ffmpeg, ffprobe, job, info, preset_key, codec, fast, workdir, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise Cancelled()
+            if ratio is not None and ratio >= PRECHECK_SKIP:
+                return ("copied", "미리 검사해 보니 압축해도 줄지 않는 영상이라 원본을 그대로 복사했습니다 "
+                        f"({_mb(os.path.getsize(job.video))})", copy_original())
+
+        def convert(embedded, src=info):
+            cmd = build_command(ffmpeg, job, src, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
                                 font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error",
-                                codec=codec, embedded=embedded)
+                                codec=codec, embedded=embedded, fast=fast)
             return _run_ffmpeg(cmd, workdir, info["duration"], cancel_event, on_progress)
         rc, err = convert(emb)
         if rc != 0 and emb["subs"] and not (cancel_event is not None and cancel_event.is_set()):
             # 영상 안의 자막이 망가져서 실패했을 수 있으니, 그 자막 없이 한 번 더 시도
             rc, err = convert(None)
             emb["note"] = f"영상 안에 있던 자막 {len(info['subs'])}개는 문제가 있어 넣지 못함"
+        hdr = not copy and bool(hdr_filter(info))
+        if rc != 0 and hdr and not (cancel_event is not None and cancel_event.is_set()):
+            # 색을 바꾸는 기능이 없는 FFmpeg이거나 색 정보가 이상한 영상 → 색은 그대로 두고 다시 시도
+            v = dict(info["video"][0], color_transfer=None)
+            rc, err = convert(emb, dict(info, video=[v] + info["video"][1:]))
+            hdr = False
         if emb["note"]:
             notes.append(emb["note"])
         if ffmpeg_log is not None:
@@ -708,7 +873,10 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
             _safe_remove(out_tmp)
             if ffmpeg_log is not None:  # 상세 로그 모드에서는 오류 줄만 골라 번역
                 err = "\n".join(l for l in err.splitlines() if "error" in l.lower() or "invalid" in l.lower()) or err
-            raise UserError(translate_error(err), err[-3000:])
+            why = translate_error(err)
+            if copy and "저장 공간" not in why and "권한" not in why:
+                why = "이 영상은 다시 압축하지 않고는 자막을 넣을 수 없는 형식입니다. 다른 압축 강도를 골라 주세요."
+            raise UserError(why, err[-3000:])
         # 결과물이 정상인지 다시 확인
         try:
             chk = probe(ffprobe, out_tmp)
@@ -721,8 +889,7 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
         src_size, out_size = os.path.getsize(job.video), os.path.getsize(out_tmp)
         if not job.subtitle and out_size >= src_size:
             _safe_remove(out_tmp)
-            copy_path = os.path.join(job.out_dir, job.out_base + os.path.splitext(job.video)[1].lower())
-            shutil.copy2(job.video, copy_path)
+            copy_path = copy_original()
             on_progress(1.0)
             return ("copied", f"이미 충분히 압축된 영상이라 원본을 그대로 복사했습니다 ({_mb(src_size)})",
                     copy_path)
@@ -733,8 +900,15 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                     f"{_mb(src_size)} → {_mb(out_size)}, 원본이 이미 작게 압축되어 있어 {-pct:.0f}% 늘어남")
         what = ("자막 합병(" + ("하드서브" if sub_mode == "hard" else "소프트서브") + ")+압축") if job.subtitle else "압축"
         msg = f"{what} 완료 ({size_txt})"
-        if codec != DEFAULT_CODEC:
-            notes.append(CODECS[codec]["label"] + " 형식")
+        if copy:
+            msg = f"자막 넣기 완료 (다시 압축하지 않아 화질 그대로, {_mb(out_size)})"
+        else:
+            if codec != DEFAULT_CODEC:
+                notes.append(CODECS[codec]["label"] + " 형식")
+            if fast:
+                notes.append("빠른 변환")
+            if hdr:
+                notes.append("HDR 영상이라 일반 색으로 바꿈")
         if notes:
             msg += " · " + ", ".join(notes)
         return "ok", msg, final
@@ -868,8 +1042,13 @@ class TimeEstimator:
 
 
 def run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing=True, sub_font=None,
-              codec=DEFAULT_CODEC):
+              codec=DEFAULT_CODEC, fast=False):
     """여러 영상을 순서대로 처리. callback(event, **data)로 진행 상황을 알린다."""
+    with keep_awake():  # 오래 걸려도 컴퓨터가 절전으로 들어가지 않게
+        return _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing, sub_font, codec, fast)
+
+
+def _run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing, sub_font, codec, fast):
     tools = (find_tool("ffmpeg"), find_tool("ffprobe"))
     sizes = []
     for j in jobs:
@@ -893,7 +1072,7 @@ def run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing=
         name = os.path.basename(job.video)
         try:
             status, msg, out = process_job(job, preset_key, sub_mode, cancel_event, prog,
-                                           skip_existing, tools, sub_font=sub_font, codec=codec)
+                                           skip_existing, tools, sub_font=sub_font, codec=codec, fast=fast)
             summary[status] += 1
             append_log(job.out_dir, f"[{ {'ok': '성공', 'copied': '원본복사', 'skipped': '건너뜀'}[status] }] {name}: {msg}")
             callback("done", index=i, status=status, message=msg)
