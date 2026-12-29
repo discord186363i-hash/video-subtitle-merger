@@ -9,11 +9,11 @@ on:
       tag:
         description: "공개할 버전"
         required: true
-        default: "v1.0.1"
+        default: "v1.0.2"
       build_run:
         description: "확인한 zip의 제작 기록 번호"
         required: true
-        default: "52522072698"
+        default: "52529812749"
 
 permissions:
   contents: write
