@@ -39,6 +39,13 @@ PRESETS = {
     "balanced": {"label": "추천 균형 압축",   "crf": 23, "preset": "medium", "abr": "128k", "max_h": None},
     "small":    {"label": "최대 용량 줄이기", "crf": 28, "preset": "medium", "abr": "96k",  "max_h": 720},
 }
+# 영상 형식(코덱). H.265는 같은 화질에서 용량이 더 작지만 느리고, 오래된 기기에서 재생이 안 될 수 있다.
+# crf 숫자는 형식마다 뜻이 달라서, H.265는 H.264 프리셋과 화질이 비슷해지는 값을 따로 둔다.
+CODECS = {
+    "h264": {"label": "H.264"},
+    "h265": {"label": "H.265", "crf": {"high": 21, "balanced": 24, "small": 28}, "preset": "medium"},
+}
+DEFAULT_CODEC = "h264"
 SUB_MODES = {"hard": "하드서브 (화면에 자막을 새김)", "soft": "소프트서브 (자막 켜기/끄기 가능)"}
 
 
@@ -473,6 +480,7 @@ def probe(ffprobe, path):
 
 
 _ERROR_MAP = [
+    ("Unknown encoder", "이 컴퓨터의 FFmpeg(영상 변환 도구)가 선택한 영상 형식을 지원하지 않습니다. [H.265로 용량 더 줄이기] 체크를 꺼 주세요."),
     ("No space left", "저장 공간(디스크)이 부족합니다."),
     ("Permission denied", "파일에 접근할 권한이 없습니다. 다른 프로그램에서 파일을 열고 있는지 확인해 주세요."),
     ("moov atom not found", "영상 파일이 손상되었거나 끝까지 다운로드되지 않은 파일입니다."),
@@ -492,7 +500,7 @@ def translate_error(text):
 
 
 def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
-                  font_family=None, loglevel="error"):
+                  font_family=None, loglevel="error", codec=DEFAULT_CODEC):
     p = PRESETS[preset_key]
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", loglevel, "-i", job.video]
     soft = bool(sub_name) and sub_mode == "soft"
@@ -514,7 +522,15 @@ def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fo
         cmd += ["-map", "0:a"]
     if soft:
         cmd += ["-map", "1:0"]
-    cmd += ["-vf", ",".join(vf), "-c:v", "libx264", "-preset", p["preset"], "-crf", str(p["crf"])]
+    cmd += ["-vf", ",".join(vf)]
+    if codec == "h265":
+        c = CODECS["h265"]
+        cmd += ["-c:v", "libx265", "-preset", c["preset"], "-crf", str(c["crf"][preset_key]),
+                "-x265-params", "log-level=error"]
+        if not soft:
+            cmd += ["-tag:v", "hvc1"]  # 아이폰·맥에서도 mp4가 재생되도록
+    else:
+        cmd += ["-c:v", "libx264", "-preset", p["preset"], "-crf", str(p["crf"])]
     if info["audio"]:
         cmd += ["-c:a", "aac", "-b:a", p["abr"]]
     if soft:
@@ -574,8 +590,9 @@ def existing_output(job):
 
 def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                 on_progress=lambda f: None, skip_existing=True, tools=None, sub_font=None,
-                ffmpeg_log=None):
+                ffmpeg_log=None, codec=DEFAULT_CODEC):
     """영상 1개 처리. 반환: (상태, 메시지, 결과경로). 상태: ok / copied / skipped
+    codec: 영상 형식. "h264"(기본) / "h265"
     sub_font: 하드서브 자막 폰트 파일 경로(.otf/.ttf). None이면 맑은 고딕.
     ffmpeg_log: 리스트를 주면 FFmpeg 상세 로그(폰트 선택 정보 포함)를 담아 준다(검증용)."""
     ffmpeg, ffprobe = tools or (find_tool("ffmpeg"), find_tool("ffprobe"))
@@ -616,7 +633,8 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                     fonts_ok = True
                     notes.append(f"자막 폰트 {family}")
         cmd = build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
-                            font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error")
+                            font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error",
+                            codec=codec)
         rc, err = _run_ffmpeg(cmd, workdir, info["duration"], cancel_event, on_progress)
         if ffmpeg_log is not None:
             ffmpeg_log.append(err)
@@ -652,6 +670,8 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
                     f"{_mb(src_size)} → {_mb(out_size)}, 원본이 이미 작게 압축되어 있어 {-pct:.0f}% 늘어남")
         what = ("자막 합병(" + ("하드서브" if sub_mode == "hard" else "소프트서브") + ")+압축") if job.subtitle else "압축"
         msg = f"{what} 완료 ({size_txt})"
+        if codec != DEFAULT_CODEC:
+            notes.append(CODECS[codec]["label"] + " 형식")
         if notes:
             msg += " · " + ", ".join(notes)
         return "ok", msg, final
@@ -784,7 +804,8 @@ class TimeEstimator:
         return None if r is None else now + r
 
 
-def run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing=True, sub_font=None):
+def run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing=True, sub_font=None,
+              codec=DEFAULT_CODEC):
     """여러 영상을 순서대로 처리. callback(event, **data)로 진행 상황을 알린다."""
     tools = (find_tool("ffmpeg"), find_tool("ffprobe"))
     sizes = []
@@ -809,7 +830,7 @@ def run_batch(jobs, preset_key, sub_mode, cancel_event, callback, skip_existing=
         name = os.path.basename(job.video)
         try:
             status, msg, out = process_job(job, preset_key, sub_mode, cancel_event, prog,
-                                           skip_existing, tools, sub_font=sub_font)
+                                           skip_existing, tools, sub_font=sub_font, codec=codec)
             summary[status] += 1
             append_log(job.out_dir, f"[{ {'ok': '성공', 'copied': '원본복사', 'skipped': '건너뜀'}[status] }] {name}: {msg}")
             callback("done", index=i, status=status, message=msg)

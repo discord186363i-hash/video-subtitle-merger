@@ -24,7 +24,7 @@
 을 일괄 처리하는 Windows용 데스크톱 프로그램입니다. 파이썬·FFmpeg를 몰라도 zip을 풀어 exe만 실행하면 쓸 수 있게 배포합니다.
 
 - 저장소: https://github.com/discord186363i-hash/video-subtitle-merger (Public)
-- 현재 버전: **v1.0.0** (`app.pyw`의 `APP_VERSION`)
+- 현재 버전: **v1.0.1** (`app.pyw`의 `APP_VERSION`)
 
 ## 파일 구조
 | 파일 | 역할 |
@@ -48,6 +48,7 @@
 - **출력**: 원본 폴더 아래 `압축완료/`. 작업 중에는 `이름.작업중.mp4`로 쓰고 성공하면 바꿔 이름 붙임(실패 시 찌꺼기 삭제).
   압축 결과가 원본보다 크면(자막 없는 경우) 원본을 그대로 복사. 실패 이유는 `압축완료/작업기록.txt`에 쉬운 한국어로.
 - **압축 프리셋** (`core.PRESETS`): 고화질(CRF20/slow/192k) · **추천 균형(CRF23, 기본)** · 최대 줄이기(CRF28/96k/720p 축소). libx264 + aac.
+- **영상 형식** (`core.CODECS`): H.264(기본) / H.265(화면의 "H.265로 용량 더 줄이기" 체크박스). H.265는 프리셋마다 별도 CRF(21/24/28)를 쓰고, mp4에는 `hvc1` 태그를 붙임(애플 기기 재생용).
 - **자막 방식**: 하드서브(기본, mp4) / 소프트서브(mkv에 한국어 자막 트랙).
 - **자막 인코딩**: UTF-8 / UTF-8 BOM / UTF-16 / CP949 자동 판별, SMI→SRT 자동 변환.
 - **UI 폰트**: 학교안심 그림일기 OTF R. 설치하지 않아도 `fonts/`에서 이 프로그램 전용으로 로딩(`AddFontResourceExW`, FR_PRIVATE). 없으면 맑은 고딕.
@@ -55,7 +56,7 @@
 - **하드서브 커스텀 폰트**: `fonts/` 목록 또는 [폰트 파일 선택]. 미설치 폰트도 FFmpeg `fontsdir`로 사용.
   선택 즉시 `check_sub_font`가 FFmpeg로 1프레임 시험해서 실제 사용된 폰트를 확인(Arial 대체 여부 검사).
 - **시간 표시**: 경과 / `약 MM:SS 남음` / `오후 2:15 완료 예정` / 현재 파일 진행률 / 남은 파일 수. 초반엔 "계산 중…".
-- **설정 저장**: `%APPDATA%\영상자막합병기\settings.json` (theme, sub_font, preset, sub_mode, skip_existing). 오류 기록도 같은 폴더 `오류기록.txt`.
+- **설정 저장**: `%APPDATA%\영상자막합병기\settings.json` (theme, sub_font, preset, codec, sub_mode, skip_existing). 오류 기록도 같은 폴더 `오류기록.txt`.
 
 ## 개발 환경 (포맷 후 다시 준비하기)
 ```powershell
@@ -83,7 +84,7 @@ python app.pyw          # 소스로 실행
 $env:PATH="C:\Windows\System32;C:\Windows"; $env:APPDATA="<임시폴더>\appdata"
 & "<임시폴더>\영상자막합병기\영상자막합병기.exe" --selftest "<임시폴더>\report.json" "<더미영상폴더>"
 ```
-`report.json`에서 확인: `frozen:true`, ffmpeg/fonts 경로가 임시 폴더 안, `ui_family`가 학교안심, 두 테마 `titlebar_ok`, `font_check.used`가 `HakgyoansimGeurimilgiOTF-R`, 결과 전부 `ok`. 끝나면 임시 폴더 삭제.
+`report.json`에서 확인: `frozen:true`, ffmpeg/fonts 경로가 임시 폴더 안, `ui_family`가 학교안심, 두 테마 `titlebar_ok`, `font_check.used`가 `HakgyoansimGeurimilgiOTF-R`, `results`(H.264)와 `results_h265`(H.265)가 전부 `ok`. 끝나면 임시 폴더 삭제.
 
 **새 버전 배포 순서**
 1. `app.pyw`의 `APP_VERSION` 올리기 → 테스트 → `.\build.ps1` → 위 배포판 검증

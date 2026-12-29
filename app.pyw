@@ -33,7 +33,7 @@ except Exception:
     ctypes = None
 
 APP_TITLE = "영상 자막 합병기"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 STATUS_TEXT = {"ok": "완료", "copied": "완료(원본 복사)", "skipped": "건너뜀",
                "error": "실패", "cancelled": "취소됨"}
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "영상자막합병기")
@@ -137,6 +137,7 @@ class App:
 
         self.folder = tk.StringVar()
         self.preset = tk.StringVar(value=self.settings.get("preset") if self.settings.get("preset") in core.PRESETS else "balanced")
+        self.codec = tk.StringVar(value=self.settings.get("codec") if self.settings.get("codec") in core.CODECS else core.DEFAULT_CODEC)
         self.sub_mode = tk.StringVar(value=self.settings.get("sub_mode") if self.settings.get("sub_mode") in core.SUB_MODES else "hard")
         self.skip_existing = tk.BooleanVar(value=bool(self.settings.get("skip_existing", True)))
         self.theme_var = tk.StringVar(value=self.theme_name)
@@ -289,6 +290,12 @@ class App:
                                  command=self.save_now)
             rb.pack(side="left", padx=(4, 14))
             self.opt_widgets.append(rb)
+        # H.265 선택 (새 줄을 만들면 영상 목록이 좁아져서 압축 강도 줄 끝에 둔다)
+        cb = ttk.Checkbutton(r1, text="H.265로 용량 더 줄이기 (변환이 느림)", variable=self.codec,
+                             onvalue="h265", offvalue=core.DEFAULT_CODEC, style="Card.TCheckbutton",
+                             command=self.on_codec)
+        cb.pack(side="left", padx=(16, 0))
+        self.opt_widgets.append(cb)
         r2 = ttk.Frame(f3, style="Card.TFrame")
         r2.pack(fill="x", padx=10, pady=3)
         ttk.Label(r2, text="자막 방식", style="CardBold.TLabel", width=9).pack(side="left")
@@ -740,9 +747,16 @@ class App:
         if save:
             self.save_now()
 
+    def on_codec(self):
+        if self.codec.get() == "h265":
+            self.log("H.265는 용량이 더 작지만 변환이 더 오래 걸리고, 오래된 TV·기기에서는 재생되지 않을 수 있습니다. "
+                     "영상 1개로 먼저 시험해 보세요.")
+        self.save_now()
+
     def save_now(self):
         self.settings.update({"theme": self.theme_name, "sub_font": self.sub_font_path,
-                              "preset": self.preset.get(), "sub_mode": self.sub_mode.get(),
+                              "preset": self.preset.get(), "codec": self.codec.get(),
+                              "sub_mode": self.sub_mode.get(),
                               "skip_existing": bool(self.skip_existing.get())})
         save_settings(self.settings)
 
@@ -842,7 +856,7 @@ class App:
         if not self.jobs:
             messagebox.showinfo(APP_TITLE, "먼저 영상이 들어 있는 폴더를 선택해 주세요.")
             return
-        p, m = self.preset.get(), self.sub_mode.get()
+        p, m, c = self.preset.get(), self.sub_mode.get(), self.codec.get()
         sub_font = self.sub_font_path if (m == "hard" and self.sub_font_path) else None
         if sub_font and not os.path.isfile(sub_font):
             messagebox.showwarning(APP_TITLE, "선택한 자막 폰트 파일을 찾을 수 없습니다. 자막 폰트를 다시 골라 주세요.")
@@ -858,7 +872,8 @@ class App:
         self.file_start = None
         self.cur_index = None
         fnt = (" / 자막 폰트: " + core.font_label(sub_font)) if sub_font else ""
-        self.log(f"작업 시작: {len(self.jobs)}개 / {core.PRESETS[p]['label']} / {core.SUB_MODES[m]}{fnt}")
+        self.log(f"작업 시작: {len(self.jobs)}개 / {core.PRESETS[p]['label']} / {core.CODECS[c]['label']} / "
+                 f"{core.SUB_MODES[m]}{fnt}")
         jobs = list(self.jobs)
         skip = self.skip_existing.get()
 
@@ -867,7 +882,7 @@ class App:
 
         def work():
             try:
-                core.run_batch(jobs, p, m, self.cancel_event, cb, skip, sub_font=sub_font)
+                core.run_batch(jobs, p, m, self.cancel_event, cb, skip, sub_font=sub_font, codec=c)
             except Exception:
                 self.q.put(("crash", {"text": traceback.format_exc()}))
                 self.q.put(("finished", {"summary": None}))
@@ -1082,12 +1097,13 @@ def self_test(report_path, folder):
             r["themes"][name] = {"bg": root.cget("bg"), "titlebar_ok": list(getattr(app, "titlebar_ok", ()) or ())}
         r["font_check"] = {k: v for k, v in core.check_sub_font(app.sub_font_path, r["ffmpeg"]).items() if k != "log"}
         jobs = core.scan(folder)
-        events = []
-        core.run_batch(jobs, "balanced", "hard", threading.Event(),
-                       lambda ev, **d: events.append((ev, {k: v for k, v in d.items() if isinstance(v, (str, int, float))})),
-                       skip_existing=False, sub_font=app.sub_font_path)
         r["jobs"] = len(jobs)
-        r["results"] = [d for ev, d in events if ev == "done"]
+        for key, codec in (("results", "h264"), ("results_h265", "h265")):  # 두 영상 형식 모두 실제로 변환
+            events = []
+            core.run_batch(jobs, "balanced", "hard", threading.Event(),
+                           lambda ev, **d: events.append((ev, {k: v for k, v in d.items() if isinstance(v, (str, int, float))})),
+                           skip_existing=False, sub_font=app.sub_font_path, codec=codec)
+            r[key] = [d for ev, d in events if ev == "done"]
         root.destroy()
         r["ok"] = True
     except Exception:
