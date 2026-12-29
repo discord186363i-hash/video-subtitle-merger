@@ -209,8 +209,11 @@ def test_audio(d):
     """소리: 입체 음향은 용량을 더 준다"""
     v = d + "/입체.mkv"
     ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=6", "-f", "lavfi", "-i",
-       "anoisesrc=d=6:c=pink:r=48000,aformat=channel_layouts=5.1", "-f", "lavfi", "-i", "anoisesrc=d=6:c=pink:r=48000,aformat=channel_layouts=stereo",
+       "aevalsrc=" + "|".join(f"0.3*(random({n})-0.5)" for n in range(6)) + ":c=5.1:s=48000:d=6",  # 여섯 스피커에 서로 다른 소리
+       "-f", "lavfi", "-i", "aevalsrc=0.3*(random(0)-0.5)|0.3*(random(1)-0.5):c=stereo:s=48000:d=6",
        "-map", 0, "-map", 1, "-map", 2, "-c:v", "libx264", "-crf", 5, "-c:a", "ac3", "-b:a", "448k", v)
+    cmd = core.build_command(FFMPEG, job_for(v), core.probe(FFPROBE, v), "balanced", "hard", None, None, False, d + "/x.mp4")
+    check("소리 용량 설정: 5.1채널 384k, 2채널 128k", cmd[cmd.index("-b:a:0") + 1] == "384k" and cmd[cmd.index("-b:a:1") + 1] == "128k", cmd)
     a = info_of(run(v)[2])["a"]
     size = [sum(int(x) for x in subprocess.run([FFPROBE, "-v", "error", "-select_streams", f"a:{n}", "-show_entries", "packet=size", "-of", "csv=p=0",
             glob.glob(d + "/압축완료/입체.*")[0]], capture_output=True, text=True).stdout.replace(",", "").split()) * 8 / 6000 for n in (0, 1)]
