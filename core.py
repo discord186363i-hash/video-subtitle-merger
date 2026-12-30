@@ -574,6 +574,7 @@ def plan_embedded(info, has_sub, sub_mode):
 
 
 _ERROR_MAP = [
+    ("Impossible to convert between the formats", "영상의 색 정보가 특이해서 변환하지 못했습니다."),
     ("Unknown encoder", "이 컴퓨터의 FFmpeg(영상 변환 도구)가 선택한 영상 형식을 지원하지 않습니다. [H.265로 용량 더 줄이기] 체크를 꺼 주세요."),
     ("No space left", "저장 공간(디스크)이 부족합니다."),
     ("Permission denied", "파일에 접근할 권한이 없습니다. 다른 프로그램에서 파일을 열고 있는지 확인해 주세요."),
@@ -608,6 +609,16 @@ def source_video_bitrate(info):
         total = num(fmt.get("size")) * 8 / info["duration"]
         br = int(total - sum(num(a.get("bit_rate")) or num(a.get("tags", {}).get("BPS")) for a in info["audio"]))
     return max(br, 0)
+
+
+# FFmpeg의 크기·형식 변환 기능이 처리하지 못하는 색 표시. 그대로 두면 변환이 시작되자마자 실패한다.
+_BAD_COLOR_SPACES = {"bt2020c", "bt2020cl", "bt2020_cl", "chroma-derived-c", "chroma-derived-nc", "ictcp"}
+
+
+def color_fix_filter(info):
+    """처리하지 못하는 색 표시(bt2020c 등)를 처리할 수 있는 가장 가까운 것으로 바꾸는 필터. 필요 없으면 None.
+    화질을 높인(업스케일) 영상에 이런 표시가 잘못 붙어 있는 경우가 많다."""
+    return "setparams=colorspace=bt2020nc" if info["video"][0].get("color_space") in _BAD_COLOR_SPACES else None
 
 
 def hdr_filter(info):
@@ -681,7 +692,8 @@ def build_command(ffmpeg, job, info, preset_key, sub_mode, sub_name, sub_fmt, fo
     emb = embedded or {"subs": [], "fonts": []}
     if soft:
         cmd += ["-i", sub_name]
-    vf = [] if copy or not hdr_filter(info) else [hdr_filter(info)]  # 자막보다 먼저 색을 바꿔야 자막 밝기가 정상
+    first = None if copy else hdr_filter(info) or color_fix_filter(info)
+    vf = [first] if first else []  # 자막보다 먼저 색을 바꿔야 자막 밝기가 정상
     if sub_name and sub_mode == "hard":
         # 사용자가 폰트를 지정하면 모든 자막(SRT/SMI/ASS)에 적용, 아니면 SRT만 맑은 고딕(기존 동작)
         fam = font_family or (FALLBACK_SUB_FAMILY if sub_fmt == "srt" else None)
@@ -991,12 +1003,17 @@ def process_job(job, preset_key="balanced", sub_mode="hard", cancel_event=None,
 
         use_gpu = gpu and not copy
 
-        def convert(embedded, src=info):
-            cmd = build_command(ffmpeg, job, src, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
+        def convert(embedded, src=None):
+            cmd = build_command(ffmpeg, job, src or info, preset_key, sub_mode, sub_name, sub_fmt, fonts_ok, out_tmp,
                                 font_family=family, loglevel="verbose" if ffmpeg_log is not None else "error",
                                 codec=codec, embedded=embedded, fast=fast, gpu=use_gpu)
             return _run_ffmpeg(cmd, workdir, info["duration"], cancel_event, on_progress)
         rc, err = convert(emb)
+        if (rc != 0 and not copy and "impossible to convert between the formats" in err.lower()
+                and not color_fix_filter(info) and not (cancel_event is not None and cancel_event.is_set())):
+            # 미리 알아채지 못한 색 표시 문제 → 색 표시를 바꿔서 다시 시도
+            info = dict(info, video=[dict(info["video"][0], color_space="bt2020c")] + info["video"][1:])
+            rc, err = convert(emb)
         if rc != 0 and use_gpu and not (cancel_event is not None and cancel_event.is_set()):
             use_gpu = False
             notes.append("그래픽카드로는 되지 않아 일반 방식으로 변환")

@@ -344,6 +344,33 @@ def test_gpu(d):
           and i["v"]["codec_tag_string"] == "hvc1", m)
 
 
+def test_color_space(d):
+    """FFmpeg 7.1 이상이 처리하지 못하는 색 표시(bt2020c)가 붙은 영상 (실제 사용자 오류)"""
+    v = d + "/색표시.mkv"
+    ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=4", "-f", "lavfi", "-i", "sine=duration=4", "-vf",
+       "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt2020c:range=tv", "-c:v", "libx265",
+       "-x265-params", "log-level=error:colorprim=bt2020:transfer=bt709:colormatrix=bt2020c", "-c:a", "aac", v)
+    shutil.copy(v, d + "/자막없음.mkv")
+    write(d + "/색표시.srt", srt("한글 자막"))
+    check("시험 영상의 색 표시가 bt2020c", info_of(v)["v"].get("color_space") == "bt2020c", info_of(v)["v"])
+    for codec, preset, name in (("h264", "balanced", v), ("h265", "small", v), ("h265", "balanced", d + "/자막없음.mkv")):
+        try:
+            s, m, o = run(name, preset, codec=codec)
+            i = info_of(o)
+            check(f"색 표시 bt2020c {codec}/{preset}/{os.path.basename(name)}", s in ("ok", "copied") and abs(i["dur"] - 4) < .2 and plays_clean(o), m)
+        except core.UserError as e:
+            check(f"색 표시 bt2020c {codec}/{preset}/{os.path.basename(name)}", False, e.detail[-400:])
+    probe = core.probe   # ffprobe가 색 표시를 알려 주지 않는 경우를 흉내
+    core.probe = lambda *a: (lambda i: dict(i, video=[dict(i["video"][0], color_space=None)]))(probe(*a))
+    try:
+        s, m, o = run(v)   # 미리 알아채지 못해도 다시 시도해서 성공해야 한다
+        check("색 표시 문제를 미리 몰라도 다시 시도", s == "ok" and plays_clean(o), m)
+    except core.UserError as e:
+        check("색 표시 문제를 미리 몰라도 다시 시도", False, e.detail[-400:])
+    finally:
+        core.probe = probe
+
+
 def test_misc(d):
     v = make(d + "/큰영상.mp4", "testsrc2=size=1280x960:rate=25", dur=6)
     ev = threading.Event()
